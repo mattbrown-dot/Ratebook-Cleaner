@@ -13,11 +13,12 @@ import pandas as pd
 TERM_MILEAGE_PATTERN = re.compile(
     r"^\s*(\d{2,3})\s*[*x×/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
 )
+PAYMENT_PROFILE_PATTERN = re.compile(r"^\s*(\d+)\s*\+\s*(\d+)\s*$")
 
 
 @dataclass
 class DetectionRecipe:
-    layout_type: str  # "flat", "matrix", or "stacked"
+    layout_type: str  # "flat", "matrix", "quote_matrix", or "stacked"
     header_row: int = 0
     id_columns: list[str] = field(default_factory=list)
     value_columns: list[str] = field(default_factory=list)
@@ -64,6 +65,23 @@ def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
     suffix = match.group(3).lower()
     total_mileage = raw_miles * 1000 if suffix == "k" else raw_miles
     return term, total_mileage
+
+
+def _is_quote_matrix(raw_df: pd.DataFrame) -> bool:
+    """Detect stacked quote matrices containing Customer/Funder headers and X+Y payment profiles."""
+    has_customer = False
+    has_funder = False
+    has_profile = False
+    for r in range(len(raw_df)):
+        for v in raw_df.iloc[r]:
+            s = _normalize_cell(v).lower()
+            if s == "customer":
+                has_customer = True
+            elif s == "funder":
+                has_funder = True
+            elif PAYMENT_PROFILE_PATTERN.match(s):
+                has_profile = True
+    return has_customer and has_funder and has_profile
 
 
 def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) -> pd.DataFrame:
@@ -174,11 +192,20 @@ def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]
 
 
 def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
-    """Detect whether a sheet is a flat table, matrix grid, or vertically stacked grid."""
+    """Detect whether a sheet is a quote matrix, term*mileage matrix, stacked grid, or flat table."""
+    if _is_quote_matrix(raw_df):
+        return DetectionRecipe(
+            layout_type="quote_matrix",
+            header_row=0,
+            id_columns=["vehicle", "cap_id", "quote_ref", "maintenance", "payment_profile", "upfront", "term", "mileage"],
+            value_columns=["customer_rental", "funder_rental"],
+            rate_types=["Customer", "Funder"],
+            notes=["Detected stacked quote matrix with payment profiles (e.g. 12+23) and Customer/Funder rentals."],
+        )
+
     header_row = _find_header_row(raw_df)
     header_vals = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
     ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
-
     matrix_tokens = sorted({tok for tok in ff_matrix if tok})
 
     rate_types: set[str] = set()
@@ -224,6 +251,119 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
         rate_types=sorted(rate_types),
         notes=notes,
     )
+
+
+def _unpivot_quote_matrix(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Unpivot stacked quote blocks (CCH / mileages / Maintained / Customer & Funder / X+Y)."""
+    vehicle: str | None = None
+    cap_id: Any = None
+    blp: Any = None
+    otr: Any = None
+    quote_ref: str | None = None
+
+    for r in range(min(10, len(raw_df))):
+        c0 = _normalize_cell(raw_df.iloc[r, 0])
+        c1 = _normalize_cell(raw_df.iloc[r, 1]) if raw_df.shape[1] > 1 else ""
+        if r == 0 and c0:
+            vehicle = c0
+        elif c0.lower().startswith("quote ref"):
+            quote_ref = c1 or None
+
+        for c in range(raw_df.shape[1] - 1):
+            key = _normalize_cell(raw_df.iloc[r, c]).upper()
+            val = raw_df.iloc[r, c + 1]
+            if pd.notna(val):
+                if key == "CAP ID":
+                    cap_id = val
+                elif key == "BLP":
+                    blp = val
+                elif key == "OTR":
+                    otr = val
+
+    records: list[dict[str, Any]] = []
+    current_mileages: dict[int, int] = {}
+    current_roles: dict[int, str] = {}
+    current_maint = "Maintained"
+
+    for r in range(len(raw_df)):
+        row = [raw_df.iloc[r, c] for c in range(raw_df.shape[1])]
+        c0_str = _normalize_cell(row[0])
+        row_strs = [_normalize_cell(v) for v in row if pd.notna(v) and _normalize_cell(v)]
+
+        if c0_str.upper() == "CCH" or any(s.upper() == "CCH" for s in row_strs):
+            current_mileages = {}
+            last_m: int | None = None
+            for c_idx, val in enumerate(row):
+                if c_idx == 0 or pd.isna(val):
+                    continue
+                s = _normalize_cell(val).replace(",", "")
+                if re.match(r"^\d{3,6}$", s):
+                    last_m = int(s)
+                    current_mileages[c_idx] = last_m
+                elif s.lower() in {"customer", "funder"} and last_m is not None:
+                    current_mileages[c_idx] = last_m
+            continue
+
+        row_lower = {s.lower() for s in row_strs}
+        if "customer" in row_lower and "funder" in row_lower:
+            current_roles = {}
+            for c_idx in range(1, len(row)):
+                role_s = _normalize_cell(row[c_idx]).lower()
+                if role_s in {"customer", "funder"}:
+                    current_roles[c_idx] = role_s
+            if c0_str.lower() in {"maintained", "non-maintained", "unmaintained"}:
+                current_maint = c0_str
+            continue
+
+        if c0_str.lower() in {"maintained", "non-maintained", "unmaintained"}:
+            current_maint = c0_str
+            continue
+
+        match = PAYMENT_PROFILE_PATTERN.match(c0_str)
+        if match:
+            upfront = int(match.group(1))
+            term = int(match.group(2))
+            by_mileage: dict[int | None, dict[str, float]] = {}
+
+            for c_idx in range(1, len(row)):
+                val = row[c_idx]
+                if pd.isna(val):
+                    continue
+                num_val = pd.to_numeric(val, errors="coerce")
+                if pd.isna(num_val):
+                    continue
+
+                mile = current_mileages.get(c_idx)
+                if mile is None:
+                    for lc in range(c_idx, 0, -1):
+                        if lc in current_mileages:
+                            mile = current_mileages[lc]
+                            break
+
+                role = current_roles.get(c_idx, "")
+                if not role:
+                    role = "customer" if c_idx % 2 == 1 else "funder"
+                by_mileage.setdefault(mile, {})[role] = float(num_val)
+
+            for mile, roles in by_mileage.items():
+                records.append({
+                    "vehicle": vehicle,
+                    "cap_id": cap_id,
+                    "blp": blp,
+                    "otr": otr,
+                    "quote_ref": quote_ref,
+                    "maintenance": current_maint,
+                    "payment_profile": c0_str,
+                    "upfront": upfront,
+                    "term": term,
+                    "mileage": mile,
+                    "customer_rental": roles.get("customer"),
+                    "funder_rental": roles.get("funder"),
+                })
+
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records).dropna(axis=1, how="all").reset_index(drop=True)
 
 
 def _pivot_rental_types_wide(
@@ -373,13 +513,11 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
     if "Dec-26" in out.columns and "manufacturer" not in out.columns:
         out = out.rename(columns={"Dec-26": "manufacturer"})
 
-    # If a long table still has a 'rental_type' and 'rental' column, pivot rental_type into separate columns
     if "rental_type" in out.columns and "rental" in out.columns:
         term_cols = [c for c in ["term", "mileage", "annual_mileage"] if c in out.columns]
         id_vars = [c for c in out.columns if c not in term_cols + ["rental_type", "rental"]]
         out = _pivot_rental_types_wide(melted=out, id_vars=id_vars, term_cols=term_cols)
 
-    # Remove repeated sub-header rows (e.g. CAP CODE)
     for cap_col in ["cap_code", "CAP CODE"]:
         if cap_col in out.columns:
             cap_s = _as_series(out, cap_col)
@@ -408,7 +546,9 @@ def convert_ratebook(
     raw_df = _read_raw_sheet(source, sheet_name=sheet_name)
     recipe = auto_detect_recipe(raw_df)
 
-    if recipe.layout_type == "matrix":
+    if recipe.layout_type == "quote_matrix":
+        df = _unpivot_quote_matrix(raw_df)
+    elif recipe.layout_type == "matrix":
         df = _unpivot_matrix_sheet(raw_df, header_row=recipe.header_row)
     else:
         h_row = recipe.header_row
