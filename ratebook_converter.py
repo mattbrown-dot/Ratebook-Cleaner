@@ -13,8 +13,6 @@ import pandas as pd
 TERM_MILEAGE_PATTERN = re.compile(
     r"^\s*(\d{2,3})\s*[*x×/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
 )
-TERM_ONLY_PATTERN = re.compile(r"^\s*(\d{2,3})\s*(?:m|mo|mos|months?)?\s*$", re.I)
-MILEAGE_PATTERN = re.compile(r"^\s*(\d[\d,\s]*)\s*([kKmM]?)\s*$")
 
 
 @dataclass
@@ -27,10 +25,24 @@ class DetectionRecipe:
     notes: list[str] = field(default_factory=list)
 
 
+RatebookRecipe = DetectionRecipe
+
+
 def _normalize_cell(val: Any) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return ""
     return str(val).strip()
+
+
+def _as_series(df: pd.DataFrame, col: str) -> pd.Series:
+    """Return a single Series even if duplicate column names exist."""
+    obj = df[col]
+    if isinstance(obj, pd.DataFrame):
+        combined = obj.iloc[:, 0]
+        for i in range(1, obj.shape[1]):
+            combined = combined.where(combined.notna(), obj.iloc[:, i])
+        return combined
+    return obj
 
 
 def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
@@ -57,7 +69,6 @@ def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) 
         except Exception:
             return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="openpyxl")
 
-    # BytesIO / uploaded file-like object
     source.seek(0)
     try:
         return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="calamine")
@@ -155,7 +166,6 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
         if v.strip().lower() in {"finance", "service", "total", "rental"}
     })
 
-    # Detect repeated header blocks further down the sheet (stacked grids)
     stacked_headers = 0
     for r in range(header_row + 2, len(raw_df)):
         row_str = " ".join(_normalize_cell(v).lower() for v in raw_df.iloc[r])
@@ -209,7 +219,6 @@ def _unpivot_matrix_block(
         else:
             col_names.append(base)
 
-    # Deduplicate column names cleanly while keeping track of matrix slots
     seen: dict[str, int] = {}
     unique_cols: list[str] = []
     for name in col_names:
@@ -226,7 +235,6 @@ def _unpivot_matrix_block(
 
     for c_idx, col_name in enumerate(unique_cols):
         raw_top = header_row_vals[c_idx] if c_idx < len(header_row_vals) else ""
-        # Forward-fill matrix header (e.g. '24*10K' spanning Finance/Service/Total columns)
         if not raw_top and c_idx > 0:
             for prev_idx in range(c_idx - 1, -1, -1):
                 prev_top = header_row_vals[prev_idx] if prev_idx < len(header_row_vals) else ""
@@ -261,7 +269,11 @@ def _unpivot_matrix_block(
             rec["rental"] = val
             records.append(rec)
 
-    return pd.DataFrame(records) if records else pd.DataFrame(columns=id_cols + ["term", "mileage", "rental_type", "rental"])
+    return (
+        pd.DataFrame(records)
+        if records
+        else pd.DataFrame(columns=id_cols + ["term", "mileage", "rental_type", "rental"])
+    )
 
 
 def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -271,7 +283,6 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     out = df.copy()
 
-    # Standardize common vehicle/spec headers where generic/date headers appear
     rename_map: dict[str, str] = {}
     if "Dec-26" in out.columns and "manufacturer" not in out.columns:
         rename_map["Dec-26"] = "manufacturer"
@@ -302,23 +313,24 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
     if rename_map:
         out = out.rename(columns=rename_map)
 
-    # Consolidate scattered rental / rate-type columns into one 'rental' + 'rental_type'
     rate_type_cols = [c for c in ["Finance", "Service", "Total"] if c in out.columns]
     rental_sources = [c for c in ["rental", "val_0"] + rate_type_cols if c in out.columns]
 
     if rental_sources:
         source_series = pd.Series(pd.NA, index=out.index, dtype="object")
         for col in reversed(rental_sources):
-            s_str = out[col].astype(str).str.strip()
-            mask = out[col].notna() & s_str.ne("") & s_str.str.lower().ne("nan")
+            s = _as_series(out, col)
+            s_str = s.astype(str).str.strip()
+            mask = s.notna() & s_str.ne("") & s_str.str.lower().ne("nan")
             source_series = source_series.where(~mask, col)
 
         coalesced = pd.Series(pd.NA, index=out.index, dtype="object")
         priority_order = [c for c in ["val_0"] + rate_type_cols + ["rental"] if c in out.columns]
         for col in priority_order:
-            s_str = out[col].astype(str).str.strip()
-            mask = coalesced.isna() & out[col].notna() & s_str.ne("") & s_str.str.lower().ne("nan")
-            coalesced = coalesced.where(~mask, out[col])
+            s = _as_series(out, col)
+            s_str = s.astype(str).str.strip()
+            mask = coalesced.isna() & s.notna() & s_str.ne("") & s_str.str.lower().ne("nan")
+            coalesced = coalesced.where(~mask, s)
 
         cols_to_drop = [c for c in ["val_0"] + rate_type_cols if c in out.columns]
         if "rental" in out.columns:
@@ -338,7 +350,7 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
             })
             out.insert(insert_at + 1, "rental_type", rental_type)
         else:
-            existing_rt = out["rental_type"].astype(str).str.strip()
+            existing_rt = _as_series(out, "rental_type").astype(str).str.strip()
             mapped_rt = source_series.replace({
                 "Finance": "Finance",
                 "Service": "Service",
@@ -346,27 +358,34 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
                 "val_0": "Rental",
                 "rental": "Rental",
             })
-            missing_rt = out["rental_type"].isna() | existing_rt.eq("") | existing_rt.str.lower().eq("nan")
-            out["rental_type"] = out["rental_type"].where(~missing_rt, mapped_rt)
+            missing_rt = (
+                _as_series(out, "rental_type").isna()
+                | existing_rt.eq("")
+                | existing_rt.str.lower().eq("nan")
+            )
+            out["rental_type"] = _as_series(out, "rental_type").where(~missing_rt, mapped_rt)
 
-    # Remove repeated sub-header rows (e.g. CAP CODE or literal 'Rental' header rows)
     for cap_col in ["cap_code", "CAP CODE"]:
         if cap_col in out.columns:
-            out = out[out[cap_col].astype(str).str.strip().str.upper() != "CAP CODE"]
+            cap_s = _as_series(out, cap_col)
+            out = out[cap_s.astype(str).str.strip().str.upper() != "CAP CODE"]
     if "rental" in out.columns:
-        out = out[out["rental"].astype(str).str.strip().str.lower() != "rental"]
+        ren_s = _as_series(out, "rental")
+        out = out[ren_s.astype(str).str.strip().str.lower() != "rental"]
 
-    # Convert 'rental' to numeric where possible
     if "rental" in out.columns:
-        numeric_rental = pd.to_numeric(out["rental"], errors="coerce")
+        ren_s = _as_series(out, "rental")
+        numeric_rental = pd.to_numeric(ren_s, errors="coerce")
         if numeric_rental.notna().any():
             out["rental"] = numeric_rental
 
-    # Drop completely empty columns (including columns with only whitespace or 'nan')
+    out = out.loc[:, ~out.columns.duplicated()]
     out = out.dropna(axis=1, how="all")
+
     keep_cols: list[str] = []
     for col in out.columns:
-        non_null = out[col].dropna().astype(str).str.strip()
+        s = _as_series(out, col)
+        non_null = s.dropna().astype(str).str.strip()
         meaningful = non_null[~non_null.str.lower().isin(["", "nan", "none", "<na>"])]
         if len(meaningful) > 0:
             keep_cols.append(col)
@@ -410,7 +429,3 @@ def convert_ratebook(
 
     cleaned_df = clean_ratebook_columns(df)
     return cleaned_df, recipe
-
-
-if __name__ == "__main__":
-    sample_
