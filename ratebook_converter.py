@@ -45,6 +45,14 @@ def _as_series(df: pd.DataFrame, col: str) -> pd.Series:
     return obj
 
 
+def _slug_rental_type(label: Any) -> str:
+    """Convert a rate type like 'Finance', 'Service', or 'Total' into a clean column name."""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", _normalize_cell(label).lower()).strip("_")
+    if not cleaned:
+        cleaned = "rental"
+    return cleaned if cleaned.endswith("_rental") else f"{cleaned}_rental"
+
+
 def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
     """Parse tokens like '24*10K', '36x15k', or '60_25K' into (term_months, total_mileage)."""
     text = token.strip()
@@ -150,8 +158,11 @@ def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]
                 current = val
                 hits += 1
             elif current:
-                # Keep carrying the active matrix block until a new term*mileage token or non-rental header appears
-                main_h = _normalize_cell(raw_df.iloc[header_row, c]).lower() if r != header_row else ""
+                main_h = (
+                    _normalize_cell(raw_df.iloc[header_row, c]).lower()
+                    if r != header_row
+                    else ""
+                )
                 if main_h and main_h != "rental":
                     current = ""
             filled.append(current)
@@ -215,13 +226,57 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
     )
 
 
+def _pivot_rental_types_wide(
+    melted: pd.DataFrame,
+    id_vars: list[str],
+    term_cols: list[str],
+) -> pd.DataFrame:
+    """Spread distinct rental_type values into separate columns per vehicle + term/mileage."""
+    if melted.empty or "rental_type" not in melted.columns or "rental" not in melted.columns:
+        return melted
+
+    index_cols = id_vars + [c for c in term_cols if c in melted.columns]
+    work = melted.copy()
+    work["__rental_col"] = work["rental_type"].map(_slug_rental_type)
+    work["__seq"] = work.groupby(index_cols + ["__rental_col"], dropna=False).cumcount()
+
+    pivoted = work.pivot_table(
+        index=index_cols + ["__seq"],
+        columns="__rental_col",
+        values="rental",
+        aggfunc="first",
+    ).reset_index()
+    pivoted = pivoted.drop(columns=["__seq"])
+    pivoted.columns.name = None
+
+    rental_type_cols = [c for c in pivoted.columns if c not in index_cols]
+    for rc in rental_type_cols:
+        pivoted[rc] = pd.to_numeric(pivoted[rc], errors="coerce")
+
+    front_order = [
+        c
+        for c in [
+            "Manufacturer",
+            "Model",
+            "Vehicle Description",
+            "CAP CODE",
+            "CAP ID",
+            "term",
+            "mileage",
+            "annual_mileage",
+        ]
+        if c in pivoted.columns
+    ] + rental_type_cols
+    rest_order = [c for c in pivoted.columns if c not in front_order]
+    return pivoted[front_order + rest_order].reset_index(drop=True)
+
+
 def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
-    """Unpivot a term*mileage matrix sheet into normalized rows with term, mileage, and annual_mileage."""
+    """Unpivot a term*mileage matrix sheet with each rental type in its own column."""
     n_cols = raw_df.shape[1]
     main_headers = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
     ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
 
-    # Locate sub-header row (e.g. Finance / Service / Total) if present
     sub_row_idx: int | None = None
     for r in range(max(0, header_row - 3), min(len(raw_df), header_row + 3)):
         if r == header_row:
@@ -268,7 +323,6 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
         body.columns = col_names
         return body.dropna(how="all").reset_index(drop=True)
 
-    # Determine where actual data rows begin (after header_row and sub_row_idx if below header_row)
     data_start = header_row + 1
     if sub_row_idx is not None and sub_row_idx >= data_start:
         data_start = sub_row_idx + 1
@@ -291,7 +345,7 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
     )
 
     ren_str = melted["rental"].astype(str).str.strip()
-    melted = melted[melted["rental"].notna() & ren_str.ne("") & ren_str.str.lower().ne("nan")]
+    melted = melted[melted["rental"].notna() & ren_str.ne("") & ren_str.str.lower().ne("nan")].copy()
 
     melted["term"] = melted["__m_col"].map(lambda k: meta_lookup[k]["term"])
     melted["mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["mileage"])
@@ -302,90 +356,34 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
     melted["rental"] = pd.to_numeric(melted["rental"], errors="coerce")
     melted = melted.dropna(subset=["rental"])
 
-    front_order = [
-        c
-        for c in [
-            "Manufacturer",
-            "Model",
-            "Vehicle Description",
-            "CAP CODE",
-            "CAP ID",
-            "term",
-            "mileage",
-            "annual_mileage",
-            "rental_type",
-            "rental",
-        ]
-        if c in melted.columns
-    ]
-    rest_order = [c for c in melted.columns if c not in front_order]
-    return melted[front_order + rest_order].reset_index(drop=True)
+    return _pivot_rental_types_wide(
+        melted=melted,
+        id_vars=id_vars,
+        term_cols=["term", "mileage", "annual_mileage"],
+    )
 
 
 def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Consolidate rental columns, remove repeated headers, and drop empty columns."""
+    """Ensure separate rental-type columns where applicable, strip headers, and drop empty columns."""
     if df is None or df.empty:
         return df.copy() if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
     out = df.copy()
 
-    rename_map: dict[str, str] = {}
     if "Dec-26" in out.columns and "manufacturer" not in out.columns:
-        rename_map["Dec-26"] = "manufacturer"
+        out = out.rename(columns={"Dec-26": "manufacturer"})
 
-    if rename_map:
-        out = out.rename(columns=rename_map)
+    # If a long table still has a 'rental_type' and 'rental' column, pivot rental_type into separate columns
+    if "rental_type" in out.columns and "rental" in out.columns:
+        term_cols = [c for c in ["term", "mileage", "annual_mileage"] if c in out.columns]
+        id_vars = [c for c in out.columns if c not in term_cols + ["rental_type", "rental"]]
+        out = _pivot_rental_types_wide(melted=out, id_vars=id_vars, term_cols=term_cols)
 
-    rate_type_cols = [c for c in ["Finance", "Service", "Total"] if c in out.columns]
-    rental_sources = [c for c in ["rental", "val_0"] + rate_type_cols if c in out.columns]
-
-    if rental_sources:
-        source_series = pd.Series(pd.NA, index=out.index, dtype="object")
-        for col in reversed(rental_sources):
-            s = _as_series(out, col)
-            s_str = s.astype(str).str.strip()
-            mask = s.notna() & s_str.ne("") & s_str.str.lower().ne("nan")
-            source_series = source_series.where(~mask, col)
-
-        coalesced = pd.Series(pd.NA, index=out.index, dtype="object")
-        priority_order = [c for c in ["val_0"] + rate_type_cols + ["rental"] if c in out.columns]
-        for col in priority_order:
-            s = _as_series(out, col)
-            s_str = s.astype(str).str.strip()
-            mask = coalesced.isna() & s.notna() & s_str.ne("") & s_str.str.lower().ne("nan")
-            coalesced = coalesced.where(~mask, s)
-
-        cols_to_drop = [c for c in ["val_0"] + rate_type_cols if c in out.columns]
-        if "rental" in out.columns:
-            cols_to_drop.append("rental")
-        out = out.drop(columns=cols_to_drop)
-
-        insert_at = min(4, len(out.columns))
-        out.insert(insert_at, "rental", coalesced)
-
-        if "rental_type" not in out.columns:
-            rental_type = source_series.replace({
-                "Finance": "Finance",
-                "Service": "Service",
-                "Total": "Total",
-                "val_0": "Rental",
-                "rental": "Rental",
-            })
-            out.insert(insert_at + 1, "rental_type", rental_type)
-
+    # Remove repeated sub-header rows (e.g. CAP CODE)
     for cap_col in ["cap_code", "CAP CODE"]:
         if cap_col in out.columns:
             cap_s = _as_series(out, cap_col)
             out = out[cap_s.astype(str).str.strip().str.upper() != "CAP CODE"]
-    if "rental" in out.columns:
-        ren_s = _as_series(out, "rental")
-        out = out[ren_s.astype(str).str.strip().str.lower() != "rental"]
-
-    if "rental" in out.columns:
-        ren_s = _as_series(out, "rental")
-        numeric_rental = pd.to_numeric(ren_s, errors="coerce")
-        if numeric_rental.notna().any():
-            out["rental"] = numeric_rental
 
     out = out.loc[:, ~out.columns.duplicated()]
     out = out.dropna(axis=1, how="all")
