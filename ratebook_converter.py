@@ -46,7 +46,7 @@ def _as_series(df: pd.DataFrame, col: str) -> pd.Series:
 
 
 def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
-    """Parse tokens like '24*10K', '36x15k', or '60_25K' into (term_months, annual_mileage)."""
+    """Parse tokens like '24*10K', '36x15k', or '60_25K' into (term_months, total_mileage)."""
     text = token.strip()
     match = TERM_MILEAGE_PATTERN.match(text)
     if not match:
@@ -54,8 +54,8 @@ def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
     term = int(match.group(1))
     raw_miles = int(match.group(2))
     suffix = match.group(3).lower()
-    mileage = raw_miles * 1000 if suffix == "k" else raw_miles
-    return term, mileage
+    total_mileage = raw_miles * 1000 if suffix == "k" else raw_miles
+    return term, total_mileage
 
 
 def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) -> pd.DataFrame:
@@ -101,7 +101,7 @@ def list_excel_sheets(source: str | Path | io.BytesIO) -> list[str]:
 
 
 def _find_header_row(raw_df: pd.DataFrame) -> int:
-    """Locate the primary header row containing vehicle/lease identifiers or matrix keys."""
+    """Locate the main column header row (e.g. Manufacturer, Model, CAP CODE, Rental)."""
     markers = {
         "cap code",
         "cap_code",
@@ -111,12 +111,6 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
         "model",
         "vehicle description",
         "description",
-        "term",
-        "mileage",
-        "rental",
-        "finance",
-        "service",
-        "total",
     }
     best_row = 0
     best_score = -1
@@ -125,18 +119,13 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
     for r in range(scan_limit):
         row_vals = [_normalize_cell(v).lower() for v in raw_df.iloc[r]]
         score = 0
-        matrix_hits = 0
         for cell in row_vals:
             if not cell:
                 continue
             if cell in markers or any(m in cell for m in markers):
-                score += 2
-            t, m = _parse_term_mileage(cell)
-            if t is not None and m is not None:
-                matrix_hits += 1
-                score += 2
-        if matrix_hits >= 2:
-            score += 4
+                score += 3
+            if cell == "rental":
+                score += 1
         if score > best_score:
             best_score = score
             best_row = r
@@ -144,27 +133,51 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
     return best_row
 
 
+def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]:
+    """Find and forward-fill term*mileage headers above the main header row."""
+    n_cols = raw_df.shape[1]
+    best_filled: list[str] = [""] * n_cols
+    best_hits = 0
+
+    for r in range(max(0, header_row - 4), min(len(raw_df), header_row + 2)):
+        filled: list[str] = []
+        current = ""
+        hits = 0
+        for c in range(n_cols):
+            val = _normalize_cell(raw_df.iloc[r, c])
+            t, m = _parse_term_mileage(val)
+            if t is not None and m is not None:
+                current = val
+                hits += 1
+            elif current:
+                # Keep carrying the active matrix block until a new term*mileage token or non-rental header appears
+                main_h = _normalize_cell(raw_df.iloc[header_row, c]).lower() if r != header_row else ""
+                if main_h and main_h != "rental":
+                    current = ""
+            filled.append(current)
+        if hits > best_hits:
+            best_hits = hits
+            best_filled = filled
+
+    return best_filled
+
+
 def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
     """Detect whether a sheet is a flat table, matrix grid, or vertically stacked grid."""
     header_row = _find_header_row(raw_df)
     header_vals = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
-    sub_header_vals = (
-        [_normalize_cell(v) for v in raw_df.iloc[header_row + 1]]
-        if header_row + 1 < len(raw_df)
-        else []
-    )
+    ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
 
-    matrix_cols = []
-    for idx, h in enumerate(header_vals):
-        t, m = _parse_term_mileage(h)
-        if t is not None and m is not None:
-            matrix_cols.append((idx, h, t, m))
+    matrix_tokens = sorted({tok for tok in ff_matrix if tok})
 
-    rate_types = sorted({
-        v.strip()
-        for v in sub_header_vals
-        if v.strip().lower() in {"finance", "service", "total", "rental"}
-    })
+    rate_types: set[str] = set()
+    for r in range(max(0, header_row - 3), min(len(raw_df), header_row + 2)):
+        for v in raw_df.iloc[r]:
+            s = _normalize_cell(v)
+            if s.lower() in {"finance", "service", "total"}:
+                rate_types.add(s)
+    if len(matrix_tokens) >= 2 and any(h.lower() == "rental" for h in header_vals):
+        rate_types.add("Finance")
 
     stacked_headers = 0
     for r in range(header_row + 2, len(raw_df)):
@@ -175,16 +188,16 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
     id_cols = [
         h if h else f"col_{i}"
         for i, h in enumerate(header_vals)
-        if _parse_term_mileage(h) == (None, None)
+        if not ff_matrix[i] and _parse_term_mileage(h) == (None, None)
     ]
     val_cols = [h if h else f"col_{i}" for i, h in enumerate(header_vals) if h]
 
     notes: list[str] = []
-    if len(matrix_cols) >= 2:
+    if len(matrix_tokens) >= 2:
         layout_type = "matrix"
-        notes.append(f"Detected {len(matrix_cols)} term*mileage matrix blocks.")
+        notes.append(f"Detected {len(matrix_tokens)} term*mileage matrix blocks.")
         if rate_types:
-            notes.append(f"Detected sub-header rate types: {', '.join(rate_types)}.")
+            notes.append(f"Detected rate types: {', '.join(sorted(rate_types))}.")
     elif stacked_headers > 0:
         layout_type = "stacked"
         notes.append(f"Detected {stacked_headers} repeated header block(s).")
@@ -197,83 +210,116 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
         header_row=header_row,
         id_columns=id_cols,
         value_columns=val_cols,
-        rate_types=rate_types,
+        rate_types=sorted(rate_types),
         notes=notes,
     )
 
 
-def _unpivot_matrix_block(
-    block_df: pd.DataFrame,
-    header_row_vals: list[str],
-    sub_header_vals: list[str],
-    data_start_offset: int,
-) -> pd.DataFrame:
-    """Melt a matrix block (e.g. 24*10K with Finance/Service/Total sub-headers) into long rows."""
-    n_cols = block_df.shape[1]
-    col_names: list[str] = []
-    for c in range(n_cols):
-        base = header_row_vals[c] if c < len(header_row_vals) and header_row_vals[c] else f"col_{c}"
-        sub = sub_header_vals[c] if c < len(sub_header_vals) and sub_header_vals[c] else ""
-        if sub and sub.lower() != "rental":
-            col_names.append(f"{base}__{sub}")
+def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
+    """Unpivot a term*mileage matrix sheet into normalized rows with term, mileage, and annual_mileage."""
+    n_cols = raw_df.shape[1]
+    main_headers = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
+    ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
+
+    # Locate sub-header row (e.g. Finance / Service / Total) if present
+    sub_row_idx: int | None = None
+    for r in range(max(0, header_row - 3), min(len(raw_df), header_row + 3)):
+        if r == header_row:
+            continue
+        row_lower = {_normalize_cell(v).lower() for v in raw_df.iloc[r]}
+        if row_lower & {"finance", "service", "total"}:
+            sub_row_idx = r
+            break
+
+    sub_headers = (
+        [_normalize_cell(v) for v in raw_df.iloc[sub_row_idx]]
+        if sub_row_idx is not None
+        else [""] * n_cols
+    )
+
+    matrix_specs: list[dict[str, Any]] = []
+    static_cols: list[tuple[int, str]] = []
+    seen_static: dict[str, int] = {}
+
+    for c_idx in range(n_cols):
+        term, total_mileage = _parse_term_mileage(ff_matrix[c_idx])
+        h_lower = main_headers[c_idx].lower()
+        if term is not None and total_mileage is not None and (h_lower == "rental" or not main_headers[c_idx]):
+            sub_val = sub_headers[c_idx]
+            rtype = sub_val if sub_val else "Finance"
+            annual_mileage = int(round(total_mileage / (term / 12.0))) if term > 0 else np.nan
+            matrix_specs.append({
+                "col_idx": c_idx,
+                "term": term,
+                "mileage": total_mileage,
+                "annual_mileage": annual_mileage,
+                "rental_type": rtype,
+            })
         else:
-            col_names.append(base)
-
-    seen: dict[str, int] = {}
-    unique_cols: list[str] = []
-    for name in col_names:
-        count = seen.get(name, 0)
-        seen[name] = count + 1
-        unique_cols.append(name if count == 0 else f"{name}_{count}")
-
-    body = block_df.iloc[data_start_offset:].copy()
-    body.columns = unique_cols
-    body = body.dropna(how="all")
-
-    matrix_specs: list[tuple[str, int | None, int | None, str | None]] = []
-    id_cols: list[str] = []
-
-    for c_idx, col_name in enumerate(unique_cols):
-        raw_top = header_row_vals[c_idx] if c_idx < len(header_row_vals) else ""
-        if not raw_top and c_idx > 0:
-            for prev_idx in range(c_idx - 1, -1, -1):
-                prev_top = header_row_vals[prev_idx] if prev_idx < len(header_row_vals) else ""
-                t_prev, m_prev = _parse_term_mileage(prev_top)
-                if t_prev is not None and m_prev is not None:
-                    raw_top = prev_top
-                    break
-
-        term, mileage = _parse_term_mileage(raw_top)
-        sub_val = sub_header_vals[c_idx] if c_idx < len(sub_header_vals) else ""
-        if term is not None and mileage is not None:
-            rtype = sub_val if sub_val else "Rental"
-            matrix_specs.append((col_name, term, mileage, rtype))
-        else:
-            id_cols.append(col_name)
+            base_name = main_headers[c_idx] if main_headers[c_idx] else f"col_{c_idx}"
+            cnt = seen_static.get(base_name, 0)
+            seen_static[base_name] = cnt + 1
+            col_name = base_name if cnt == 0 else f"{base_name}_{cnt}"
+            static_cols.append((c_idx, col_name))
 
     if not matrix_specs:
-        return body.reset_index(drop=True)
+        col_names = [name for _, name in static_cols]
+        body = raw_df.iloc[header_row + 1 :].copy()
+        body.columns = col_names
+        return body.dropna(how="all").reset_index(drop=True)
 
-    records: list[dict[str, Any]] = []
-    id_data = body[id_cols].to_dict(orient="records")
-    for row_idx, (_, row) in enumerate(body.iterrows()):
-        base_rec = dict(id_data[row_idx])
-        for col_name, term, mileage, rtype in matrix_specs:
-            val = row[col_name]
-            if pd.isna(val) or _normalize_cell(val) == "":
-                continue
-            rec = dict(base_rec)
-            rec["term"] = term
-            rec["mileage"] = mileage
-            rec["rental_type"] = rtype
-            rec["rental"] = val
-            records.append(rec)
+    # Determine where actual data rows begin (after header_row and sub_row_idx if below header_row)
+    data_start = header_row + 1
+    if sub_row_idx is not None and sub_row_idx >= data_start:
+        data_start = sub_row_idx + 1
 
-    return (
-        pd.DataFrame(records)
-        if records
-        else pd.DataFrame(columns=id_cols + ["term", "mileage", "rental_type", "rental"])
+    body = raw_df.iloc[data_start:].dropna(how="all").copy()
+    rename_map: dict[int, str] = {idx: name for idx, name in static_cols}
+    for spec in matrix_specs:
+        rename_map[spec["col_idx"]] = f"__m_{spec['col_idx']}"
+
+    body = body.rename(columns=rename_map)
+    id_vars = [name for _, name in static_cols]
+    value_vars = [f"__m_{spec['col_idx']}" for spec in matrix_specs]
+    meta_lookup = {f"__m_{spec['col_idx']}": spec for spec in matrix_specs}
+
+    melted = body.melt(
+        id_vars=id_vars,
+        value_vars=value_vars,
+        var_name="__m_col",
+        value_name="rental",
     )
+
+    ren_str = melted["rental"].astype(str).str.strip()
+    melted = melted[melted["rental"].notna() & ren_str.ne("") & ren_str.str.lower().ne("nan")]
+
+    melted["term"] = melted["__m_col"].map(lambda k: meta_lookup[k]["term"])
+    melted["mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["mileage"])
+    melted["annual_mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["annual_mileage"])
+    melted["rental_type"] = melted["__m_col"].map(lambda k: meta_lookup[k]["rental_type"])
+    melted = melted.drop(columns=["__m_col"])
+
+    melted["rental"] = pd.to_numeric(melted["rental"], errors="coerce")
+    melted = melted.dropna(subset=["rental"])
+
+    front_order = [
+        c
+        for c in [
+            "Manufacturer",
+            "Model",
+            "Vehicle Description",
+            "CAP CODE",
+            "CAP ID",
+            "term",
+            "mileage",
+            "annual_mileage",
+            "rental_type",
+            "rental",
+        ]
+        if c in melted.columns
+    ]
+    rest_order = [c for c in melted.columns if c not in front_order]
+    return melted[front_order + rest_order].reset_index(drop=True)
 
 
 def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -286,29 +332,6 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
     rename_map: dict[str, str] = {}
     if "Dec-26" in out.columns and "manufacturer" not in out.columns:
         rename_map["Dec-26"] = "manufacturer"
-
-    spec_fallbacks = {
-        "col_1": "model",
-        "col_2": "vehicle_description",
-        "col_4": "cap_id",
-        "col_5": "mst",
-        "col_6": "otr",
-        "col_7": "p11d",
-        "col_8": "fuel",
-        "col_93": "co2_emissions",
-        "col_94": "combined_mpg",
-        "col_95": "ncap_rating",
-        "col_96": "euro_rating",
-        "col_97": "ins_group",
-        "col_98": "rde_cert_level",
-        "col_99": "emissions_test_cycle",
-        "col_100": "wltp_co2_comb_min",
-        "col_101": "wltp_cons_comb_mpg",
-        "col_102": "model_year",
-    }
-    for src, dst in spec_fallbacks.items():
-        if src in out.columns and dst not in out.columns:
-            rename_map[src] = dst
 
     if rename_map:
         out = out.rename(columns=rename_map)
@@ -349,21 +372,6 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
                 "rental": "Rental",
             })
             out.insert(insert_at + 1, "rental_type", rental_type)
-        else:
-            existing_rt = _as_series(out, "rental_type").astype(str).str.strip()
-            mapped_rt = source_series.replace({
-                "Finance": "Finance",
-                "Service": "Service",
-                "Total": "Total",
-                "val_0": "Rental",
-                "rental": "Rental",
-            })
-            missing_rt = (
-                _as_series(out, "rental_type").isna()
-                | existing_rt.eq("")
-                | existing_rt.str.lower().eq("nan")
-            )
-            out["rental_type"] = _as_series(out, "rental_type").where(~missing_rt, mapped_rt)
 
     for cap_col in ["cap_code", "CAP CODE"]:
         if cap_col in out.columns:
@@ -402,26 +410,11 @@ def convert_ratebook(
     raw_df = _read_raw_sheet(source, sheet_name=sheet_name)
     recipe = auto_detect_recipe(raw_df)
 
-    h_row = recipe.header_row
-    header_vals = [_normalize_cell(v) for v in raw_df.iloc[h_row]]
-    sub_vals = (
-        [_normalize_cell(v) for v in raw_df.iloc[h_row + 1]]
-        if h_row + 1 < len(raw_df)
-        else []
-    )
-
     if recipe.layout_type == "matrix":
-        has_sub_headers = any(
-            v.lower() in {"finance", "service", "total", "rental"} for v in sub_vals
-        )
-        offset = 2 if has_sub_headers else 1
-        df = _unpivot_matrix_block(
-            raw_df.iloc[h_row:],
-            header_row_vals=header_vals,
-            sub_header_vals=sub_vals if has_sub_headers else [],
-            data_start_offset=offset,
-        )
+        df = _unpivot_matrix_sheet(raw_df, header_row=recipe.header_row)
     else:
+        h_row = recipe.header_row
+        header_vals = [_normalize_cell(v) for v in raw_df.iloc[h_row]]
         col_names = [h if h else f"col_{i}" for i, h in enumerate(header_vals)]
         df = raw_df.iloc[h_row + 1 :].copy()
         df.columns = col_names
