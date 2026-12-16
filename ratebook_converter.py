@@ -697,4 +697,36 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
     for col in out.columns:
         s = _as_series(out, col)
         non_null = s.dropna().astype(str).str.strip()
-        meaningful = non_null
+        meaningful = non_null[~non_null.str.lower().isin(["", "nan", "none", "<na>"])]
+        if len(meaningful) > 0:
+            keep_cols.append(col)
+    out = out[keep_cols]
+
+    return out.reset_index(drop=True)
+
+
+def convert_ratebook(
+    source: str | Path | io.BytesIO,
+    sheet_name: str | int = 0,
+) -> tuple[pd.DataFrame, DetectionRecipe]:
+    """Read a ratebook sheet, auto-detect its layout, normalize rows, and clean columns."""
+    raw_df = _read_raw_sheet(source, sheet_name=sheet_name)
+    if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+        return pd.DataFrame(), DetectionRecipe(layout_type="flat", notes=["No data rows found."])
+
+    recipe = auto_detect_recipe(raw_df)
+
+    if recipe.layout_type == "quote_matrix":
+        df = _unpivot_quote_matrix(raw_df)
+    elif recipe.layout_type == "matrix":
+        df = _unpivot_matrix_sheet(raw_df, header_row=recipe.header_row)
+    else:
+        h_row = min(max(recipe.header_row, 0), len(raw_df) - 1)
+        header_vals = [_normalize_cell(v) for v in raw_df.iloc[h_row]]
+        col_names = [h if h else f"col_{i}" for i, h in enumerate(header_vals)]
+        df = raw_df.iloc[h_row + 1 :].copy()
+        df.columns = col_names
+        df = df.dropna(how="all")
+
+    cleaned_df = clean_ratebook_columns(df)
+    return cleaned_df, recipe
