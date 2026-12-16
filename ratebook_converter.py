@@ -27,6 +27,8 @@ UPFRONT_WORD_MAP: dict[str, int] = {
     "twelve": 12,
 }
 ALLOWED_UPFRONT_VALUES = {1, 3, 6, 9, 12}
+OLE2_MAGIC = b"\xd0\xcf\x11\xe0"
+ZIP_MAGIC = b"PK"
 
 
 @dataclass
@@ -51,6 +53,48 @@ def _normalize_cell(val: Any) -> str:
     except (TypeError, ValueError):
         pass
     return str(val).strip()
+
+
+def is_excel_source(source: str | Path | io.BytesIO) -> bool:
+    """Return True if the file or buffer is an Excel (.xls / .xlsx) workbook."""
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        if path.suffix.lower() in {".xls", ".xlsx", ".xlsm", ".xlsb"}:
+            return True
+        if path.suffix.lower() == ".csv":
+            return False
+        try:
+            with open(path, "rb") as fh:
+                magic = fh.read(4)
+            return magic.startswith(ZIP_MAGIC) or magic.startswith(OLE2_MAGIC)
+        except OSError:
+            return False
+
+    pos = source.tell()
+    magic = source.read(4)
+    source.seek(pos)
+    return magic.startswith(ZIP_MAGIC) or magic.startswith(OLE2_MAGIC)
+
+
+def _read_excel_with_engines(
+    source: str | Path | io.BytesIO,
+    sheet_name: str | int = 0,
+    header: int | None = None,
+) -> pd.DataFrame:
+    """Read an Excel sheet trying calamine, xlrd, and openpyxl."""
+    engines = ("calamine", "xlrd", "openpyxl")
+    last_exc: Exception | None = None
+    for eng in engines:
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+        try:
+            return pd.read_excel(source, sheet_name=sheet_name, header=header, engine=eng)
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+    raise ValueError("Unable to read Excel workbook.")
 
 
 def extract_upfront_months(val: Any) -> int | None:
@@ -151,7 +195,6 @@ def _is_quote_matrix(raw_df: pd.DataFrame) -> bool:
 def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFrame:
     """Read a CSV trying UTF-8, Windows-1252, and Latin-1 with ragged-row fallbacks."""
     encodings = ("utf-8", "cp1252", "latin1")
-    last_exc: Exception | None = None
 
     for enc in encodings:
         for extra in (
@@ -170,11 +213,9 @@ def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFra
                 df = pd.read_csv(source, encoding=enc, **merged_kwargs)
                 if df is not None and not df.empty:
                     return df
-            except UnicodeDecodeError as exc:
-                last_exc = exc
+            except UnicodeDecodeError:
                 break
-            except Exception as exc:
-                last_exc = exc
+            except Exception:
                 continue
 
     if isinstance(source, io.BytesIO):
@@ -193,62 +234,31 @@ def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFra
 
 def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) -> pd.DataFrame:
     """Read a CSV or Excel worksheet with no assumed header row."""
-    if isinstance(source, (str, Path)):
-        path = Path(source)
-        if path.suffix.lower() == ".csv":
-            return _read_csv_safe(path, header=None)
-        try:
-            return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="calamine")
-        except Exception:
-            try:
-                return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="openpyxl")
-            except Exception:
-                return _read_csv_safe(path, header=None)
-
-    source.seek(0)
-    header_bytes = source.read(4)
-    source.seek(0)
-
-    if not header_bytes.startswith(b"PK"):
-        return _read_csv_safe(source, header=None)
-
-    try:
-        return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="calamine")
-    except Exception:
+    if is_excel_source(source):
+        return _read_excel_with_engines(source, sheet_name=sheet_name, header=None)
+    if isinstance(source, io.BytesIO):
         source.seek(0)
-        try:
-            return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="openpyxl")
-        except Exception:
-            source.seek(0)
-            return _read_csv_safe(source, header=None)
+    return _read_csv_safe(source, header=None)
 
 
 def list_excel_sheets(source: str | Path | io.BytesIO) -> list[str]:
     """Return sheet names for an Excel workbook."""
-    if isinstance(source, (str, Path)):
-        path = Path(source)
-        if path.suffix.lower() == ".csv":
-            return ["CSV"]
-        try:
-            with pd.ExcelFile(path, engine="calamine") as xl:
-                return list(xl.sheet_names)
-        except Exception:
-            with pd.ExcelFile(path, engine="openpyxl") as xl:
-                return list(xl.sheet_names)
-
-    source.seek(0)
-    header_bytes = source.read(4)
-    source.seek(0)
-    if not header_bytes.startswith(b"PK"):
+    if not is_excel_source(source):
         return ["CSV"]
 
-    try:
-        with pd.ExcelFile(source, engine="calamine") as xl:
-            return list(xl.sheet_names)
-    except Exception:
-        source.seek(0)
-        with pd.ExcelFile(source, engine="openpyxl") as xl:
-            return list(xl.sheet_names)
+    last_exc: Exception | None = None
+    for eng in ("calamine", "xlrd", "openpyxl"):
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+        try:
+            with pd.ExcelFile(source, engine=eng) as xl:
+                return list(xl.sheet_names)
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+    return ["Sheet1"]
 
 
 def _find_header_row(raw_df: pd.DataFrame) -> int:
