@@ -27,6 +27,7 @@ UPFRONT_WORD_MAP: dict[str, int] = {
     "twelve": 12,
 }
 ALLOWED_UPFRONT_VALUES = {1, 3, 6, 9, 12}
+EXCEL_EXTENSIONS = {".xls", ".xlsx", ".xlsm", ".xlsb"}
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0"
 ZIP_MAGIC = b"PK"
 
@@ -65,19 +66,26 @@ def _has_binary_magic(source: str | Path | io.BytesIO) -> bool:
         except OSError:
             return False
 
-    pos = source.tell()
+    source.seek(0)
     magic = source.read(4)
-    source.seek(pos)
+    source.seek(0)
     return magic.startswith(ZIP_MAGIC) or magic.startswith(OLE2_MAGIC)
 
 
-def is_excel_source(source: str | Path | io.BytesIO) -> bool:
+def is_excel_source(source: str | Path | io.BytesIO, filename: str | None = None) -> bool:
     """Return True if the file or buffer is an Excel (.xls / .xlsx) workbook."""
-    if isinstance(source, (str, Path)):
-        suffix = Path(source).suffix.lower()
-        if suffix in {".xls", ".xlsx", ".xlsm", ".xlsb"}:
+    if filename:
+        ext = Path(filename).suffix.lower()
+        if ext in EXCEL_EXTENSIONS:
             return True
-        if suffix == ".csv":
+        if ext == ".csv":
+            return False
+
+    if isinstance(source, (str, Path)):
+        ext = Path(source).suffix.lower()
+        if ext in EXCEL_EXTENSIONS:
+            return True
+        if ext == ".csv":
             return False
         return _has_binary_magic(source)
 
@@ -90,13 +98,16 @@ def _read_excel_with_engines(
     header: int | None = None,
 ) -> pd.DataFrame:
     """Read an Excel sheet trying calamine, xlrd, and openpyxl."""
-    engines = ("calamine", "xlrd", "openpyxl")
+    engines = ("xlrd", "calamine", "openpyxl")
     failures: list[str] = []
     for eng in engines:
         if isinstance(source, io.BytesIO):
             source.seek(0)
         try:
             df = pd.read_excel(source, sheet_name=sheet_name, header=header, engine=eng)
+            if isinstance(df, dict):
+                first_key = next(iter(df))
+                df = df[first_key]
             if df is not None:
                 return df
         except Exception as exc:
@@ -208,7 +219,7 @@ def _is_quote_matrix(raw_df: pd.DataFrame) -> bool:
 def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFrame:
     """Read a CSV trying UTF-8, Windows-1252, and Latin-1 with ragged-row fallbacks."""
     if _has_binary_magic(source):
-        raise ValueError("File has binary Excel/ZIP magic bytes and cannot be read as CSV.")
+        raise ValueError("File is a binary Excel workbook and cannot be read as CSV.")
 
     encodings = ("utf-8", "cp1252", "latin1")
 
@@ -250,25 +261,33 @@ def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFra
 
 def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) -> pd.DataFrame:
     """Read a CSV or Excel worksheet with no assumed header row."""
-    if is_excel_source(source):
-        return _read_excel_with_engines(source, sheet_name=sheet_name, header=None)
     if isinstance(source, io.BytesIO):
         source.seek(0)
+
+    if is_excel_source(source):
+        target_sheet: str | int = 0 if sheet_name in (None, "CSV") else sheet_name
+        return _read_excel_with_engines(source, sheet_name=target_sheet, header=None)
+
     return _read_csv_safe(source, header=None)
 
 
-def list_excel_sheets(source: str | Path | io.BytesIO) -> list[str]:
+def list_excel_sheets(source: str | Path | io.BytesIO, filename: str | None = None) -> list[str]:
     """Return sheet names for an Excel workbook."""
-    if not is_excel_source(source):
+    if isinstance(source, io.BytesIO):
+        source.seek(0)
+
+    if not is_excel_source(source, filename=filename):
         return ["CSV"]
 
     failures: list[str] = []
-    for eng in ("calamine", "xlrd", "openpyxl"):
+    for eng in ("xlrd", "calamine", "openpyxl"):
         if isinstance(source, io.BytesIO):
             source.seek(0)
         try:
             with pd.ExcelFile(source, engine=eng) as xl:
-                return list(xl.sheet_names)
+                names = [str(n) for n in xl.sheet_names]
+                if names:
+                    return names
         except Exception as exc:
             failures.append(f"{eng}: {type(exc).__name__}: {exc}")
             continue
