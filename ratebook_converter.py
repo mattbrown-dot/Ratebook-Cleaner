@@ -14,6 +14,10 @@ TERM_MILEAGE_PATTERN = re.compile(
     r"^\s*(\d{2,3})\s*[*x/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
 )
 PAYMENT_PROFILE_PATTERN = re.compile(r"^\s*(\d+)\s*\+\s*(\d+)\s*$")
+UPFRONT_COLUMN_PATTERN = re.compile(
+    r"(payment[_\s-]*plan|upfront|initial[_\s-]*rentals?|down[_\s-]*payment|spread[_\s-]*rentals?)",
+    re.IGNORECASE,
+)
 UPFRONT_WORD_MAP: dict[str, int] = {
     "one": 1,
     "single": 1,
@@ -667,9 +671,7 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
         out = out.rename(columns={"Dec-26": "manufacturer"})
 
     upfront_candidates = [
-        c
-        for c in out.columns
-        if re.search(r"(upfront|initial[_\s-]*rentals?|down[_\s-]*payment)", str(c).lower())
+        c for c in out.columns if UPFRONT_COLUMN_PATTERN.search(str(c))
     ]
     if upfront_candidates:
         target_upfront = "upfront" if "upfront" in out.columns else upfront_candidates[0]
