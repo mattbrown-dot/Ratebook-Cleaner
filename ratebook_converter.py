@@ -85,7 +85,7 @@ def _is_quote_matrix(raw_df: pd.DataFrame) -> bool:
 
 
 def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) -> pd.DataFrame:
-    """Read a worksheet with no assumed header row using calamine or openpyxl fallback."""
+    """Read a CSV or Excel worksheet with no assumed header row."""
     if isinstance(source, (str, Path)):
         path = Path(source)
         if path.suffix.lower() == ".csv":
@@ -93,14 +93,31 @@ def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) 
         try:
             return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="calamine")
         except Exception:
-            return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="openpyxl")
+            try:
+                return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="openpyxl")
+            except Exception:
+                return pd.read_csv(path, header=None, low_memory=False)
 
     source.seek(0)
+    header_bytes = source.read(4)
+    source.seek(0)
+
+    if not header_bytes.startswith(b"PK"):
+        try:
+            return pd.read_csv(source, header=None, low_memory=False)
+        except Exception:
+            source.seek(0)
+            return pd.read_csv(source, header=None, sep=None, engine="python")
+
     try:
         return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="calamine")
     except Exception:
         source.seek(0)
-        return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="openpyxl")
+        try:
+            return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="openpyxl")
+        except Exception:
+            source.seek(0)
+            return pd.read_csv(source, header=None, low_memory=False)
 
 
 def list_excel_sheets(source: str | Path | io.BytesIO) -> list[str]:
@@ -197,10 +214,21 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
         return DetectionRecipe(
             layout_type="quote_matrix",
             header_row=0,
-            id_columns=["vehicle", "cap_id", "quote_ref", "maintenance", "payment_profile", "upfront", "term", "mileage"],
+            id_columns=[
+                "vehicle",
+                "cap_id",
+                "quote_ref",
+                "maintenance",
+                "payment_profile",
+                "upfront",
+                "term",
+                "mileage",
+            ],
             value_columns=["customer_rental", "funder_rental"],
             rate_types=["Customer", "Funder"],
-            notes=["Detected stacked quote matrix with payment profiles (e.g. 12+23) and Customer/Funder rentals."],
+            notes=[
+                "Detected stacked quote matrix with payment profiles (e.g. 12+23) and Customer/Funder rentals."
+            ],
         )
 
     header_row = _find_header_row(raw_df)
