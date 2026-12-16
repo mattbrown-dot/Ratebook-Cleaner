@@ -17,12 +17,12 @@ TERM_ONLY_PATTERN = re.compile(
     r"^\s*(\d{1,3})\s*(?:m|mo|mos|mths?|months?)\s*$", re.IGNORECASE
 )
 MPA_MILEAGE_PATTERN = re.compile(
-    r"^\s*(\d[\d,\s]*)\s*(?:mpa|pa|miles?\s*p\.?\s*a\.?|miles?\s*per\s*annum)\s*$",
+    r"^\s*(\d[\d,\s]*)\s*(?:mpa|pa|miles?(?:\s*p\.?\s*a\.?|\s*per\s*annum)?)\s*$",
     re.IGNORECASE,
 )
 PAYMENT_PROFILE_PATTERN = re.compile(r"^\s*(\d+)\s*\+\s*(\d+)\s*$")
 UPFRONT_COLUMN_PATTERN = re.compile(
-    r"(payment[_\s-]*plan|upfront|initial[_\s-]*rentals?|down[_\s-]*payment|spread[_\s-]*rentals?)",
+    r"^(?:payment[_\s-]*plan|upfront|initial[_\s-]*(?:rentals?|payments?)|down[_\s-]*payment|spread[_\s-]*rentals?)$",
     re.IGNORECASE,
 )
 UPFRONT_WORD_MAP: dict[str, int] = {
@@ -81,11 +81,20 @@ def _parse_term_token(token: str) -> int | None:
 
 
 def _parse_mpa_token(token: str) -> int | None:
-    match = MPA_MILEAGE_PATTERN.match(_normalize_cell(token))
-    if not match:
+    s = _normalize_cell(token)
+    if not s:
         return None
-    cleaned = re.sub(r"[\s,]+", "", match.group(1))
-    return int(cleaned) if cleaned.isdigit() else None
+    match = MPA_MILEAGE_PATTERN.match(s)
+    if match:
+        cleaned = re.sub(r"[\s,]+", "", match.group(1))
+        if cleaned.isdigit():
+            val = int(cleaned)
+            return val if 1000 <= val <= 250000 else None
+    k_match = re.match(r"^\s*(\d{1,3})\s*[kK]\s*(?:mpa|pa|miles?)?\s*$", s)
+    if k_match:
+        val = int(k_match.group(1)) * 1000
+        return val if 1000 <= val <= 250000 else None
+    return None
 
 
 def _detect_sheet_upfront(raw_df: pd.DataFrame) -> int | None:
@@ -93,7 +102,6 @@ def _detect_sheet_upfront(raw_df: pd.DataFrame) -> int | None:
     if raw_df is None or raw_df.empty:
         return None
 
-    # Direct check: C1 label ("Initial Payments") and C2 value (e.g. "1")
     if raw_df.shape[0] > 1 and raw_df.shape[1] > 2:
         c1_text = _normalize_cell(raw_df.iloc[0, 2]).lower()
         c2_val = extract_upfront_months(raw_df.iloc[1, 2])
@@ -102,7 +110,6 @@ def _detect_sheet_upfront(raw_df: pd.DataFrame) -> int | None:
         if c2_val is not None and not c1_text:
             return c2_val
 
-    # General scan across top metadata rows (rows 0..6)
     scan_rows = min(len(raw_df), 7)
     for r in range(scan_rows):
         for c in range(raw_df.shape[1]):
@@ -202,15 +209,6 @@ def extract_upfront_months(val: Any) -> int | None:
             return int(num)
     except ValueError:
         pass
-
-    num_match = re.search(
-        r"\b(1|3|6|9|12)\b(?:\s*(?:down|upfront|initial|advance|payment|payments|rental|rentals|x|\+))?",
-        s,
-    )
-    if num_match:
-        candidate = int(num_match.group(1))
-        if candidate in ALLOWED_UPFRONT_VALUES:
-            return candidate
 
     word_match = re.search(
         r"\b(one|single|three|six|nine|twelve)\b(?:\s+(?:down|upfront|initial|advance|payment|payments|rental|rentals))?",
@@ -405,7 +403,7 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
 
 
 def _has_grouped_term_mpa_blocks(raw_df: pd.DataFrame) -> bool:
-    """Detect sheets with term spans (e.g. 24m/36m/48m) and mileage blocks (e.g. 6000 mpa) above rate subheaders."""
+    """Detect sheets with term spans (e.g. 24m/36m/48m) or repeating rate subheader blocks."""
     if raw_df is None or raw_df.empty:
         return False
     term_hits = 0
@@ -423,7 +421,7 @@ def _has_grouped_term_mpa_blocks(raw_df: pd.DataFrame) -> bool:
                 mpa_hits += 1
             elif s.lower() in RATE_SUBHEADERS:
                 sub_hits += 1
-    return mpa_hits >= 2 and sub_hits >= 2 and (term_hits >= 1 or mpa_hits >= 3)
+    return sub_hits >= 4 and (term_hits >= 1 or mpa_hits >= 2)
 
 
 def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]:
@@ -937,16 +935,20 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
         out = out.rename(columns={"Dec-26": "manufacturer"})
 
     upfront_candidates = [
-        c for c in out.columns if UPFRONT_COLUMN_PATTERN.search(str(c))
+        c for c in out.columns if UPFRONT_COLUMN_PATTERN.search(str(c).strip())
     ]
     if upfront_candidates:
         target_upfront = "upfront" if "upfront" in out.columns else upfront_candidates[0]
         s = _as_series(out, target_upfront)
-        out[target_upfront] = s.map(extract_upfront_months)
-        if target_upfront != "upfront" and "upfront" not in out.columns:
-            out = out.rename(columns={target_upfront: "upfront"})
+        parsed_upfront = s.map(extract_upfront_months)
+        if parsed_upfront.notna().any():
+            out[target_upfront] = parsed_upfront
+            if target_upfront != "upfront" and "upfront" not in out.columns:
+                out = out.rename(columns={target_upfront: "upfront"})
     elif "upfront" in out.columns:
-        out["upfront"] = _as_series(out, "upfront").map(extract_upfront_months)
+        parsed_upfront = _as_series(out, "upfront").map(extract_upfront_months)
+        if parsed_upfront.notna().any():
+            out["upfront"] = parsed_upfront
 
     if "rental_type" in out.columns and "rental" in out.columns:
         term_cols = [c for c in ["upfront", "term", "annual_mileage", "mileage"] if c in out.columns]
@@ -997,8 +999,11 @@ def convert_ratebook(
         df.columns = col_names
         df = df.dropna(how="all")
 
-    if sheet_upfront is not None and not df.empty and "upfront" not in df.columns:
-        df["upfront"] = sheet_upfront
+    if sheet_upfront is not None and not df.empty:
+        if "upfront" not in df.columns:
+            df["upfront"] = sheet_upfront
+        else:
+            df["upfront"] = df["upfront"].fillna(sheet_upfront)
 
     cleaned_df = clean_ratebook_columns(df)
     return cleaned_df, recipe
