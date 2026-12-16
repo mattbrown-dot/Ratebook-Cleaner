@@ -150,7 +150,11 @@ def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFra
     last_exc: Exception | None = None
 
     for enc in encodings:
-        for extra in ({}, {"on_bad_lines": "skip"}, {"sep": None, "engine": "python", "on_bad_lines": "skip"}):
+        for extra in (
+            {},
+            {"on_bad_lines": "skip"},
+            {"sep": None, "engine": "python", "on_bad_lines": "skip"},
+        ):
             if isinstance(source, io.BytesIO):
                 source.seek(0)
             merged_kwargs = {**kwargs, **extra}
@@ -506,4 +510,60 @@ def _unpivot_quote_matrix(raw_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records).dropna(axis=1, how="all").reset_index(drop=True)
 
 
-def
+def _pivot_rental_types_wide(
+    melted: pd.DataFrame,
+    id_vars: list[str],
+    term_cols: list[str],
+) -> pd.DataFrame:
+    """Spread distinct rental_type values into separate columns per vehicle + term/mileage."""
+    if melted is None or melted.empty or "rental_type" not in melted.columns or "rental" not in melted.columns:
+        return melted
+
+    index_cols = id_vars + [c for c in term_cols if c in melted.columns]
+    work = melted.copy()
+    work["__rental_col"] = work["rental_type"].map(_slug_rental_type)
+    work["__seq"] = work.groupby(index_cols + ["__rental_col"], dropna=False).cumcount()
+
+    pivoted = work.pivot_table(
+        index=index_cols + ["__seq"],
+        columns="__rental_col",
+        values="rental",
+        aggfunc="first",
+    ).reset_index()
+    pivoted = pivoted.drop(columns=["__seq"])
+    pivoted.columns.name = None
+
+    rental_type_cols = [c for c in pivoted.columns if c not in index_cols]
+    for rc in rental_type_cols:
+        pivoted[rc] = pd.to_numeric(pivoted[rc], errors="coerce")
+
+    front_order = [
+        c
+        for c in [
+            "Manufacturer",
+            "Model",
+            "Vehicle Description",
+            "CAP CODE",
+            "CAP ID",
+            "upfront",
+            "term",
+            "mileage",
+            "annual_mileage",
+        ]
+        if c in pivoted.columns
+    ] + rental_type_cols
+    rest_order = [c for c in pivoted.columns if c not in front_order]
+    return pivoted[front_order + rest_order].reset_index(drop=True)
+
+
+def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
+    """Unpivot a term*mileage matrix sheet with each rental type in its own column."""
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+
+    n_cols = raw_df.shape[1]
+    main_headers = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
+    ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
+
+    sub_row_idx: int | None = None
+    for r in range(max(0, header_row - 3), min(len(raw
