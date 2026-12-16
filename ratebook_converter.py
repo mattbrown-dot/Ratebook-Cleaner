@@ -14,6 +14,15 @@ TERM_MILEAGE_PATTERN = re.compile(
     r"^\s*(\d{2,3})\s*[*x×/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
 )
 PAYMENT_PROFILE_PATTERN = re.compile(r"^\s*(\d+)\s*\+\s*(\d+)\s*$")
+UPFRONT_WORD_MAP: dict[str, int] = {
+    "one": 1,
+    "single": 1,
+    "three": 3,
+    "six": 6,
+    "nine": 9,
+    "twelve": 12,
+}
+ALLOWED_UPFRONT_VALUES = {1, 3, 6, 9, 12}
 
 
 @dataclass
@@ -33,6 +42,49 @@ def _normalize_cell(val: Any) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return ""
     return str(val).strip()
+
+
+def extract_upfront_months(val: Any) -> int | None:
+    """Extract upfront rental count strictly as 1, 3, 6, 9, or 12, or return None."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return None
+    s = str(val).strip().lower()
+    if not s or s in {"nan", "none", "<na>"}:
+        return None
+
+    # Handle X+Y profile strings such as "6+23" or "12+35"
+    prof_match = PAYMENT_PROFILE_PATTERN.match(s)
+    if prof_match:
+        leading = int(prof_match.group(1))
+        return leading if leading in ALLOWED_UPFRONT_VALUES else None
+
+    # Handle exact numeric strings like "6" or "6.0"
+    try:
+        num = float(s)
+        if num.is_integer() and int(num) in ALLOWED_UPFRONT_VALUES:
+            return int(num)
+    except ValueError:
+        pass
+
+    # Handle numeric phrases like "Spread Rentals with 6 down", "1 upfront", "12 initial rentals"
+    num_match = re.search(
+        r"\b(1|3|6|9|12)\b(?:\s*(?:down|upfront|initial|advance|payment|payments|rental|rentals|x|\+))?",
+        s,
+    )
+    if num_match:
+        candidate = int(num_match.group(1))
+        if candidate in ALLOWED_UPFRONT_VALUES:
+            return candidate
+
+    # Handle word phrases like "one upfront", "six down", "twelve"
+    word_match = re.search(
+        r"\b(one|single|three|six|nine|twelve)\b(?:\s+(?:down|upfront|initial|advance|payment|payments|rental|rentals))?",
+        s,
+    )
+    if word_match:
+        return UPFRONT_WORD_MAP[word_match.group(1)]
+
+    return None
 
 
 def _as_series(df: pd.DataFrame, col: str) -> pd.Series:
@@ -384,7 +436,7 @@ def _unpivot_quote_matrix(raw_df: pd.DataFrame) -> pd.DataFrame:
 
         match = PAYMENT_PROFILE_PATTERN.match(c0_str)
         if match:
-            upfront = int(match.group(1))
+            upfront = extract_upfront_months(c0_str)
             term = int(match.group(2))
             by_mileage: dict[int | None, dict[str, float]] = {}
 
@@ -464,6 +516,7 @@ def _pivot_rental_types_wide(
             "Vehicle Description",
             "CAP CODE",
             "CAP ID",
+            "upfront",
             "term",
             "mileage",
             "annual_mileage",
@@ -567,7 +620,7 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
 
 
 def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure separate rental-type columns where applicable, strip headers, and drop empty columns."""
+    """Ensure separate rental-type columns, normalize upfront values, and drop empty columns."""
     if df is None or df.empty:
         return df.copy() if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
@@ -576,8 +629,23 @@ def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
     if "Dec-26" in out.columns and "manufacturer" not in out.columns:
         out = out.rename(columns={"Dec-26": "manufacturer"})
 
+    # Normalize upfront/initial rental columns to 1, 3, 6, 9, or 12
+    upfront_candidates = [
+        c
+        for c in out.columns
+        if re.search(r"(upfront|initial[_\s-]*rentals?|down[_\s-]*payment)", str(c).lower())
+    ]
+    if upfront_candidates:
+        target_upfront = "upfront" if "upfront" in out.columns else upfront_candidates[0]
+        s = _as_series(out, target_upfront)
+        out[target_upfront] = s.map(extract_upfront_months)
+        if target_upfront != "upfront" and "upfront" not in out.columns:
+            out = out.rename(columns={target_upfront: "upfront"})
+    elif "upfront" in out.columns:
+        out["upfront"] = _as_series(out, "upfront").map(extract_upfront_months)
+
     if "rental_type" in out.columns and "rental" in out.columns:
-        term_cols = [c for c in ["term", "mileage", "annual_mileage"] if c in out.columns]
+        term_cols = [c for c in ["upfront", "term", "mileage", "annual_mileage"] if c in out.columns]
         id_vars = [c for c in out.columns if c not in term_cols + ["rental_type", "rental"]]
         out = _pivot_rental_types_wide(melted=out, id_vars=id_vars, term_cols=term_cols)
 
@@ -617,9 +685,4 @@ def convert_ratebook(
         h_row = recipe.header_row
         header_vals = [_normalize_cell(v) for v in raw_df.iloc[h_row]]
         col_names = [h if h else f"col_{i}" for i, h in enumerate(header_vals)]
-        df = raw_df.iloc[h_row + 1 :].copy()
-        df.columns = col_names
-        df = df.dropna(how="all")
-
-    cleaned_df = clean_ratebook_columns(df)
-    return cleaned_df, recipe
+        df = raw_df
