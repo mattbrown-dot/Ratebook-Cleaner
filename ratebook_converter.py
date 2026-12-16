@@ -11,31 +11,9 @@ import pandas as pd
 
 
 TERM_MILEAGE_PATTERN = re.compile(
-    r"^\s*(\d{2,3})\s*[*x/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
-)
-TERM_ONLY_PATTERN = re.compile(r"^\s*(\d{2,3})\s*m(?:ths|onths)?\s*$", re.IGNORECASE)
-MPA_MILEAGE_PATTERN = re.compile(
-    r"^\s*(\d[\d,\s]*)\s*(?:mpa|pa|miles?\s*p\.?\s*a\.?|miles?\s*per\s*annum)\s*$",
-    re.IGNORECASE,
+    r"^\s*(\d{2,3})\s*[*x×/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
 )
 PAYMENT_PROFILE_PATTERN = re.compile(r"^\s*(\d+)\s*\+\s*(\d+)\s*$")
-UPFRONT_COLUMN_PATTERN = re.compile(
-    r"(payment[_\s-]*plan|upfront|initial[_\s-]*rentals?|down[_\s-]*payment|spread[_\s-]*rentals?)",
-    re.IGNORECASE,
-)
-UPFRONT_WORD_MAP: dict[str, int] = {
-    "one": 1,
-    "single": 1,
-    "three": 3,
-    "six": 6,
-    "nine": 9,
-    "twelve": 12,
-}
-ALLOWED_UPFRONT_VALUES = {1, 3, 6, 9, 12}
-RATE_SUBHEADERS = {"finance", "service", "total", "xs ppm", "xs_ppm", "maintenance", "non-maintenance"}
-EXCEL_EXTENSIONS = {".xls", ".xlsx", ".xlsm", ".xlsb"}
-OLE2_MAGIC = b"\xd0\xcf\x11\xe0"
-ZIP_MAGIC = b"PK"
 
 
 @dataclass
@@ -52,129 +30,9 @@ RatebookRecipe = DetectionRecipe
 
 
 def _normalize_cell(val: Any) -> str:
-    if val is None:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
         return ""
-    try:
-        if pd.isna(val):
-            return ""
-    except (TypeError, ValueError):
-        pass
     return str(val).strip()
-
-
-def _parse_term_token(token: str) -> int | None:
-    match = TERM_ONLY_PATTERN.match(_normalize_cell(token))
-    return int(match.group(1)) if match else None
-
-
-def _parse_mpa_token(token: str) -> int | None:
-    match = MPA_MILEAGE_PATTERN.match(_normalize_cell(token))
-    if not match:
-        return None
-    cleaned = re.sub(r"[\s,]+", "", match.group(1))
-    return int(cleaned) if cleaned.isdigit() else None
-
-
-def _has_binary_magic(source: str | Path | io.BytesIO) -> bool:
-    """Check whether the stream/file starts with OLE2 (.xls) or ZIP (.xlsx) magic bytes."""
-    if isinstance(source, (str, Path)):
-        try:
-            with open(source, "rb") as fh:
-                magic = fh.read(4)
-            return magic.startswith(ZIP_MAGIC) or magic.startswith(OLE2_MAGIC)
-        except OSError:
-            return False
-
-    source.seek(0)
-    magic = source.read(4)
-    source.seek(0)
-    return magic.startswith(ZIP_MAGIC) or magic.startswith(OLE2_MAGIC)
-
-
-def is_excel_source(source: str | Path | io.BytesIO, filename: str | None = None) -> bool:
-    """Return True if the file or buffer is an Excel (.xls / .xlsx) workbook."""
-    if filename:
-        ext = Path(filename).suffix.lower()
-        if ext in EXCEL_EXTENSIONS:
-            return True
-        if ext == ".csv":
-            return False
-
-    if isinstance(source, (str, Path)):
-        ext = Path(source).suffix.lower()
-        if ext in EXCEL_EXTENSIONS:
-            return True
-        if ext == ".csv":
-            return False
-        return _has_binary_magic(source)
-
-    return _has_binary_magic(source)
-
-
-def _read_excel_with_engines(
-    source: str | Path | io.BytesIO,
-    sheet_name: str | int = 0,
-    header: int | None = None,
-) -> pd.DataFrame:
-    """Read an Excel sheet trying xlrd, calamine, and openpyxl."""
-    engines = ("xlrd", "calamine", "openpyxl")
-    failures: list[str] = []
-    for eng in engines:
-        if isinstance(source, io.BytesIO):
-            source.seek(0)
-        try:
-            df = pd.read_excel(source, sheet_name=sheet_name, header=header, engine=eng)
-            if isinstance(df, dict):
-                first_key = next(iter(df))
-                df = df[first_key]
-            if df is not None:
-                return df
-        except Exception as exc:
-            failures.append(f"{eng}: {type(exc).__name__}: {exc}")
-            continue
-
-    raise ValueError(
-        "Excel reader could not parse this workbook ("
-        + "; ".join(failures)
-        + ")."
-    )
-
-
-def extract_upfront_months(val: Any) -> int | None:
-    """Extract upfront rental count strictly as 1, 3, 6, 9, or 12, or return None."""
-    s = _normalize_cell(val).lower()
-    if not s or s in {"nan", "none", "<na>"}:
-        return None
-
-    prof_match = PAYMENT_PROFILE_PATTERN.match(s)
-    if prof_match:
-        leading = int(prof_match.group(1))
-        return leading if leading in ALLOWED_UPFRONT_VALUES else None
-
-    try:
-        num = float(s)
-        if num.is_integer() and int(num) in ALLOWED_UPFRONT_VALUES:
-            return int(num)
-    except ValueError:
-        pass
-
-    num_match = re.search(
-        r"\b(1|3|6|9|12)\b(?:\s*(?:down|upfront|initial|advance|payment|payments|rental|rentals|x|\+))?",
-        s,
-    )
-    if num_match:
-        candidate = int(num_match.group(1))
-        if candidate in ALLOWED_UPFRONT_VALUES:
-            return candidate
-
-    word_match = re.search(
-        r"\b(one|single|three|six|nine|twelve)\b(?:\s+(?:down|upfront|initial|advance|payment|payments|rental|rentals))?",
-        s,
-    )
-    if word_match:
-        return UPFRONT_WORD_MAP[word_match.group(1)]
-
-    return None
 
 
 def _as_series(df: pd.DataFrame, col: str) -> pd.Series:
@@ -189,11 +47,8 @@ def _as_series(df: pd.DataFrame, col: str) -> pd.Series:
 
 
 def _slug_rental_type(label: Any) -> str:
-    """Convert a rate type like 'Finance', 'Service', 'Total', or 'XS PPM' into a column name."""
-    raw = _normalize_cell(label).lower()
-    if raw in {"xs ppm", "xs_ppm"}:
-        return "xs_ppm"
-    cleaned = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+    """Convert a rate type like 'Finance', 'Service', or 'Total' into a clean column name."""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", _normalize_cell(label).lower()).strip("_")
     if not cleaned:
         cleaned = "rental"
     return cleaned if cleaned.endswith("_rental") else f"{cleaned}_rental"
@@ -201,9 +56,7 @@ def _slug_rental_type(label: Any) -> str:
 
 def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
     """Parse tokens like '24*10K', '36x15k', or '60_25K' into (term_months, total_mileage)."""
-    text = _normalize_cell(token)
-    if not text:
-        return None, None
+    text = token.strip()
     match = TERM_MILEAGE_PATTERN.match(text)
     if not match:
         return None, None
@@ -216,116 +69,65 @@ def _parse_term_mileage(token: str) -> tuple[int | None, int | None]:
 
 def _is_quote_matrix(raw_df: pd.DataFrame) -> bool:
     """Detect stacked quote matrices containing Customer/Funder headers and X+Y payment profiles."""
-    if raw_df is None or raw_df.empty:
-        return False
     has_customer = False
     has_funder = False
     has_profile = False
-    scan_rows = min(len(raw_df), 200)
-    for r in range(scan_rows):
+    for r in range(len(raw_df)):
         for v in raw_df.iloc[r]:
             s = _normalize_cell(v).lower()
-            if not s:
-                continue
             if s == "customer":
                 has_customer = True
             elif s == "funder":
                 has_funder = True
             elif PAYMENT_PROFILE_PATTERN.match(s):
                 has_profile = True
-        if has_customer and has_funder and has_profile:
-            return True
-    return False
-
-
-def _read_csv_safe(source: str | Path | io.BytesIO, **kwargs: Any) -> pd.DataFrame:
-    """Read a CSV trying UTF-8, Windows-1252, and Latin-1 with ragged-row fallbacks."""
-    if _has_binary_magic(source):
-        raise ValueError("File is a binary Excel workbook and cannot be read as CSV.")
-
-    encodings = ("utf-8", "cp1252", "latin1")
-
-    for enc in encodings:
-        for extra in (
-            {},
-            {"on_bad_lines": "skip"},
-            {"sep": None, "engine": "python", "on_bad_lines": "skip"},
-        ):
-            if isinstance(source, io.BytesIO):
-                source.seek(0)
-            merged_kwargs = {**kwargs, **extra}
-            if merged_kwargs.get("engine") == "python":
-                merged_kwargs.pop("low_memory", None)
-            else:
-                merged_kwargs.setdefault("low_memory", False)
-            try:
-                df = pd.read_csv(source, encoding=enc, **merged_kwargs)
-                if df is not None and not df.empty:
-                    return df
-            except UnicodeDecodeError:
-                break
-            except Exception:
-                continue
-
-    if isinstance(source, io.BytesIO):
-        source.seek(0)
-    fallback_kwargs = {k: v for k, v in kwargs.items() if k != "low_memory"}
-    return pd.read_csv(
-        source,
-        encoding="cp1252",
-        encoding_errors="replace",
-        sep=None,
-        engine="python",
-        on_bad_lines="skip",
-        **fallback_kwargs,
-    )
+    return has_customer and has_funder and has_profile
 
 
 def _read_raw_sheet(source: str | Path | io.BytesIO, sheet_name: str | int = 0) -> pd.DataFrame:
-    """Read a CSV or Excel worksheet with no assumed header row."""
-    if isinstance(source, io.BytesIO):
-        source.seek(0)
-
-    if is_excel_source(source):
-        target_sheet: str | int = 0 if sheet_name in (None, "CSV") else sheet_name
-        return _read_excel_with_engines(source, sheet_name=target_sheet, header=None)
-
-    return _read_csv_safe(source, header=None)
-
-
-def list_excel_sheets(source: str | Path | io.BytesIO, filename: str | None = None) -> list[str]:
-    """Return sheet names for an Excel workbook."""
-    if isinstance(source, io.BytesIO):
-        source.seek(0)
-
-    if not is_excel_source(source, filename=filename):
-        return ["CSV"]
-
-    failures: list[str] = []
-    for eng in ("xlrd", "calamine", "openpyxl"):
-        if isinstance(source, io.BytesIO):
-            source.seek(0)
+    """Read a worksheet with no assumed header row using calamine or openpyxl fallback."""
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        if path.suffix.lower() == ".csv":
+            return pd.read_csv(path, header=None, low_memory=False)
         try:
-            with pd.ExcelFile(source, engine=eng) as xl:
-                names = [str(n) for n in xl.sheet_names]
-                if names:
-                    return names
-        except Exception as exc:
-            failures.append(f"{eng}: {type(exc).__name__}: {exc}")
-            continue
+            return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="calamine")
+        except Exception:
+            return pd.read_excel(path, sheet_name=sheet_name, header=None, engine="openpyxl")
 
-    raise ValueError(
-        "Could not list worksheets in this Excel file ("
-        + "; ".join(failures)
-        + ")."
-    )
+    source.seek(0)
+    try:
+        return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="calamine")
+    except Exception:
+        source.seek(0)
+        return pd.read_excel(source, sheet_name=sheet_name, header=None, engine="openpyxl")
+
+
+def list_excel_sheets(source: str | Path | io.BytesIO) -> list[str]:
+    """Return sheet names for an Excel workbook."""
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        if path.suffix.lower() == ".csv":
+            return ["CSV"]
+        try:
+            with pd.ExcelFile(path, engine="calamine") as xl:
+                return list(xl.sheet_names)
+        except Exception:
+            with pd.ExcelFile(path, engine="openpyxl") as xl:
+                return list(xl.sheet_names)
+
+    source.seek(0)
+    try:
+        with pd.ExcelFile(source, engine="calamine") as xl:
+            return list(xl.sheet_names)
+    except Exception:
+        source.seek(0)
+        with pd.ExcelFile(source, engine="openpyxl") as xl:
+            return list(xl.sheet_names)
 
 
 def _find_header_row(raw_df: pd.DataFrame) -> int:
     """Locate the main column header row (e.g. Manufacturer, Model, CAP CODE, Rental)."""
-    if raw_df is None or raw_df.empty:
-        return 0
-
     markers = {
         "cap code",
         "cap_code",
@@ -333,15 +135,13 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
         "manufacturer",
         "make",
         "model",
-        "vehicle brand",
-        "vehicle model",
         "vehicle description",
         "description",
     }
     best_row = 0
     best_score = -1
 
-    scan_limit = min(len(raw_df), 30)
+    scan_limit = min(len(raw_df), 25)
     for r in range(scan_limit):
         row_vals = [_normalize_cell(v).lower() for v in raw_df.iloc[r]]
         score = 0
@@ -350,7 +150,7 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
                 continue
             if cell in markers or any(m in cell for m in markers):
                 score += 3
-            if cell in {"rental", "finance", "service", "total"}:
+            if cell == "rental":
                 score += 1
         if score > best_score:
             best_score = score
@@ -359,38 +159,13 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
     return best_row
 
 
-def _has_grouped_term_mpa_blocks(raw_df: pd.DataFrame) -> bool:
-    """Detect sheets with '24m' term rows and '8000 mpa' mileage blocks above rate subheaders."""
-    if raw_df is None or raw_df.empty:
-        return False
-    term_hits = 0
-    mpa_hits = 0
-    sub_hits = 0
-    scan_limit = min(len(raw_df), 60)
-    for r in range(scan_limit):
-        for v in raw_df.iloc[r]:
-            s = _normalize_cell(v)
-            if not s:
-                continue
-            if _parse_term_token(s) is not None:
-                term_hits += 1
-            elif _parse_mpa_token(s) is not None:
-                mpa_hits += 1
-            elif s.lower() in RATE_SUBHEADERS:
-                sub_hits += 1
-    return mpa_hits >= 2 and sub_hits >= 2 and (term_hits >= 1 or mpa_hits >= 3)
-
-
 def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]:
     """Find and forward-fill term*mileage headers above the main header row."""
-    if raw_df is None or raw_df.empty:
-        return []
-
     n_cols = raw_df.shape[1]
     best_filled: list[str] = [""] * n_cols
     best_hits = 0
 
-    for r in range(max(0, header_row - 5), min(len(raw_df), header_row + 3)):
+    for r in range(max(0, header_row - 4), min(len(raw_df), header_row + 2)):
         filled: list[str] = []
         current = ""
         hits = 0
@@ -400,16 +175,13 @@ def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]
             if t is not None and m is not None:
                 current = val
                 hits += 1
-            elif _parse_mpa_token(val) is not None:
-                current = val
-                hits += 1
             elif current:
                 main_h = (
                     _normalize_cell(raw_df.iloc[header_row, c]).lower()
                     if r != header_row
                     else ""
                 )
-                if main_h and main_h not in RATE_SUBHEADERS and main_h != "rental":
+                if main_h and main_h != "rental":
                     current = ""
             filled.append(current)
         if hits > best_hits:
@@ -421,44 +193,17 @@ def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]
 
 def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
     """Detect whether a sheet is a quote matrix, term*mileage matrix, stacked grid, or flat table."""
-    if raw_df is None or raw_df.empty:
-        return DetectionRecipe(layout_type="flat", header_row=0, notes=["Empty input."])
-
     if _is_quote_matrix(raw_df):
         return DetectionRecipe(
             layout_type="quote_matrix",
             header_row=0,
-            id_columns=[
-                "vehicle",
-                "cap_id",
-                "quote_ref",
-                "maintenance",
-                "payment_profile",
-                "upfront",
-                "term",
-                "mileage",
-            ],
+            id_columns=["vehicle", "cap_id", "quote_ref", "maintenance", "payment_profile", "upfront", "term", "mileage"],
             value_columns=["customer_rental", "funder_rental"],
             rate_types=["Customer", "Funder"],
-            notes=[
-                "Detected stacked quote matrix with payment profiles (e.g. 12+23) and Customer/Funder rentals."
-            ],
+            notes=["Detected stacked quote matrix with payment profiles (e.g. 12+23) and Customer/Funder rentals."],
         )
 
-    if _has_grouped_term_mpa_blocks(raw_df):
-        header_row = min(_find_header_row(raw_df), len(raw_df) - 1)
-        return DetectionRecipe(
-            layout_type="matrix",
-            header_row=header_row,
-            id_columns=["term", "annual_mileage", "mileage"],
-            value_columns=["finance_rental", "service_rental", "total_rental", "xs_ppm"],
-            rate_types=["Finance", "Service", "Total", "XS PPM"],
-            notes=[
-                "Detected grouped term (e.g. 24m) and annual mileage (e.g. 8000 mpa) matrix blocks."
-            ],
-        )
-
-    header_row = min(_find_header_row(raw_df), len(raw_df) - 1)
+    header_row = _find_header_row(raw_df)
     header_vals = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
     ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
     matrix_tokens = sorted({tok for tok in ff_matrix if tok})
@@ -481,7 +226,7 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
     id_cols = [
         h if h else f"col_{i}"
         for i, h in enumerate(header_vals)
-        if (i >= len(ff_matrix) or not ff_matrix[i]) and _parse_term_mileage(h) == (None, None)
+        if not ff_matrix[i] and _parse_term_mileage(h) == (None, None)
     ]
     val_cols = [h if h else f"col_{i}" for i, h in enumerate(header_vals) if h]
 
@@ -510,9 +255,6 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
 
 def _unpivot_quote_matrix(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Unpivot stacked quote blocks (CCH / mileages / Maintained / Customer & Funder / X+Y)."""
-    if raw_df is None or raw_df.empty:
-        return pd.DataFrame()
-
     vehicle: str | None = None
     cap_id: Any = None
     blp: Any = None
@@ -546,7 +288,7 @@ def _unpivot_quote_matrix(raw_df: pd.DataFrame) -> pd.DataFrame:
     for r in range(len(raw_df)):
         row = [raw_df.iloc[r, c] for c in range(raw_df.shape[1])]
         c0_str = _normalize_cell(row[0])
-        row_strs = [_normalize_cell(v) for v in row if _normalize_cell(v)]
+        row_strs = [_normalize_cell(v) for v in row if pd.notna(v) and _normalize_cell(v)]
 
         if c0_str.upper() == "CCH" or any(s.upper() == "CCH" for s in row_strs):
             current_mileages = {}
@@ -579,7 +321,7 @@ def _unpivot_quote_matrix(raw_df: pd.DataFrame) -> pd.DataFrame:
 
         match = PAYMENT_PROFILE_PATTERN.match(c0_str)
         if match:
-            upfront = extract_upfront_months(c0_str)
+            upfront = int(match.group(1))
             term = int(match.group(2))
             by_mileage: dict[int | None, dict[str, float]] = {}
 
@@ -630,7 +372,7 @@ def _pivot_rental_types_wide(
     term_cols: list[str],
 ) -> pd.DataFrame:
     """Spread distinct rental_type values into separate columns per vehicle + term/mileage."""
-    if melted is None or melted.empty or "rental_type" not in melted.columns or "rental" not in melted.columns:
+    if melted.empty or "rental_type" not in melted.columns or "rental" not in melted.columns:
         return melted
 
     index_cols = id_vars + [c for c in term_cols if c in melted.columns]
@@ -654,20 +396,14 @@ def _pivot_rental_types_wide(
     front_order = [
         c
         for c in [
-            "CAP Code",
-            "IDS ID",
-            "Vehicle Brand",
-            "Vehicle Model",
-            "Vehicle Derivative",
             "Manufacturer",
             "Model",
             "Vehicle Description",
             "CAP CODE",
             "CAP ID",
-            "upfront",
             "term",
-            "annual_mileage",
             "mileage",
+            "annual_mileage",
         ]
         if c in pivoted.columns
     ] + rental_type_cols
@@ -675,108 +411,8 @@ def _pivot_rental_types_wide(
     return pivoted[front_order + rest_order].reset_index(drop=True)
 
 
-def _unpivot_grouped_term_mpa(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
-    """Unpivot sheets with '24m' term rows, '8000 mpa' mileage rows, and Finance/Service/Total/XS PPM."""
-    n_cols = raw_df.shape[1]
-    term_by_col: list[int | None] = [None] * n_cols
-    mpa_by_col: list[int | None] = [None] * n_cols
-
-    for r in range(len(raw_df)):
-        row_vals = [_normalize_cell(raw_df.iloc[r, c]) for c in range(n_cols)]
-        terms_in_row = [(c, _parse_term_token(s)) for c, s in enumerate(row_vals) if _parse_term_token(s) is not None]
-        mpas_in_row = [(c, _parse_mpa_token(s)) for c, s in enumerate(row_vals) if _parse_mpa_token(s) is not None]
-
-        if terms_in_row:
-            for c_start, t_val in terms_in_row:
-                for c in range(c_start, n_cols):
-                    term_by_col[c] = t_val
-
-        if mpas_in_row:
-            for idx, (c_start, m_val) in enumerate(mpas_in_row):
-                c_end = mpas_in_row[idx + 1][0] if idx + 1 < len(mpas_in_row) else n_cols
-                for c in range(c_start, c_end):
-                    mpa_by_col[c] = m_val
-
-    sub_headers = [_normalize_cell(raw_df.iloc[header_row, c]) for c in range(n_cols)]
-
-    matrix_specs: list[dict[str, Any]] = []
-    static_cols: list[tuple[int, str]] = []
-    seen_static: dict[str, int] = {}
-
-    for c_idx in range(n_cols):
-        sub_h = sub_headers[c_idx]
-        sub_lower = sub_h.lower()
-        mpa_val = mpa_by_col[c_idx]
-        term_val = term_by_col[c_idx]
-
-        if sub_lower in RATE_SUBHEADERS and mpa_val is not None:
-            total_mileage = int(round(mpa_val * (term_val / 12.0))) if term_val and term_val > 0 else np.nan
-            matrix_specs.append({
-                "col_idx": c_idx,
-                "term": term_val,
-                "annual_mileage": mpa_val,
-                "mileage": total_mileage,
-                "rental_type": sub_h,
-            })
-        else:
-            base_name = sub_h if sub_h else f"col_{c_idx}"
-            cnt = seen_static.get(base_name, 0)
-            seen_static[base_name] = cnt + 1
-            col_name = base_name if cnt == 0 else f"{base_name}_{cnt}"
-            static_cols.append((c_idx, col_name))
-
-    if not matrix_specs:
-        return pd.DataFrame()
-
-    body = raw_df.iloc[header_row + 1 :].dropna(how="all").copy()
-    if body.empty:
-        return pd.DataFrame()
-
-    rename_map: dict[int, str] = {idx: name for idx, name in static_cols}
-    for spec in matrix_specs:
-        rename_map[spec["col_idx"]] = f"__m_{spec['col_idx']}"
-
-    body = body.rename(columns=rename_map)
-    id_vars = [name for _, name in static_cols]
-    value_vars = [f"__m_{spec['col_idx']}" for spec in matrix_specs]
-    meta_lookup = {f"__m_{spec['col_idx']}": spec for spec in matrix_specs}
-
-    melted = body.melt(
-        id_vars=id_vars,
-        value_vars=value_vars,
-        var_name="__m_col",
-        value_name="rental",
-    )
-
-    ren_str = melted["rental"].astype(str).str.strip()
-    melted = melted[melted["rental"].notna() & ren_str.ne("") & ren_str.str.lower().ne("nan")].copy()
-
-    melted["term"] = melted["__m_col"].map(lambda k: meta_lookup[k]["term"])
-    melted["annual_mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["annual_mileage"])
-    melted["mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["mileage"])
-    melted["rental_type"] = melted["__m_col"].map(lambda k: meta_lookup[k]["rental_type"])
-    melted = melted.drop(columns=["__m_col"])
-
-    melted["rental"] = pd.to_numeric(melted["rental"], errors="coerce")
-    melted = melted.dropna(subset=["rental"])
-
-    return _pivot_rental_types_wide(
-        melted=melted,
-        id_vars=id_vars,
-        term_cols=["term", "annual_mileage", "mileage"],
-    )
-
-
 def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
     """Unpivot a term*mileage matrix sheet with each rental type in its own column."""
-    if raw_df is None or raw_df.empty:
-        return pd.DataFrame()
-
-    if _has_grouped_term_mpa_blocks(raw_df):
-        grouped = _unpivot_grouped_term_mpa(raw_df, header_row=header_row)
-        if not grouped.empty:
-            return grouped
-
     n_cols = raw_df.shape[1]
     main_headers = [_normalize_cell(v) for v in raw_df.iloc[header_row]]
     ff_matrix = _forward_fill_matrix_row(raw_df, header_row)
@@ -801,12 +437,10 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
     seen_static: dict[str, int] = {}
 
     for c_idx in range(n_cols):
-        m_token = ff_matrix[c_idx] if c_idx < len(ff_matrix) else ""
-        term, total_mileage = _parse_term_mileage(m_token)
-        h_val = main_headers[c_idx] if c_idx < len(main_headers) else ""
-        h_lower = h_val.lower()
-        if term is not None and total_mileage is not None and (h_lower == "rental" or not h_val):
-            sub_val = sub_headers[c_idx] if c_idx < len(sub_headers) else ""
+        term, total_mileage = _parse_term_mileage(ff_matrix[c_idx])
+        h_lower = main_headers[c_idx].lower()
+        if term is not None and total_mileage is not None and (h_lower == "rental" or not main_headers[c_idx]):
+            sub_val = sub_headers[c_idx]
             rtype = sub_val if sub_val else "Finance"
             annual_mileage = int(round(total_mileage / (term / 12.0))) if term > 0 else np.nan
             matrix_specs.append({
@@ -817,7 +451,7 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
                 "rental_type": rtype,
             })
         else:
-            base_name = h_val if h_val else f"col_{c_idx}"
+            base_name = main_headers[c_idx] if main_headers[c_idx] else f"col_{c_idx}"
             cnt = seen_static.get(base_name, 0)
             seen_static[base_name] = cnt + 1
             col_name = base_name if cnt == 0 else f"{base_name}_{cnt}"
@@ -834,9 +468,6 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
         data_start = sub_row_idx + 1
 
     body = raw_df.iloc[data_start:].dropna(how="all").copy()
-    if body.empty:
-        return pd.DataFrame()
-
     rename_map: dict[int, str] = {idx: name for idx, name in static_cols}
     for spec in matrix_specs:
         rename_map[spec["col_idx"]] = f"__m_{spec['col_idx']}"
@@ -873,33 +504,21 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
 
 
 def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure separate rental-type columns, normalize upfront values, and drop empty columns."""
-    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
-        return pd.DataFrame()
+    """Ensure separate rental-type columns where applicable, strip headers, and drop empty columns."""
+    if df is None or df.empty:
+        return df.copy() if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
     out = df.copy()
 
     if "Dec-26" in out.columns and "manufacturer" not in out.columns:
         out = out.rename(columns={"Dec-26": "manufacturer"})
 
-    upfront_candidates = [
-        c for c in out.columns if UPFRONT_COLUMN_PATTERN.search(str(c))
-    ]
-    if upfront_candidates:
-        target_upfront = "upfront" if "upfront" in out.columns else upfront_candidates[0]
-        s = _as_series(out, target_upfront)
-        out[target_upfront] = s.map(extract_upfront_months)
-        if target_upfront != "upfront" and "upfront" not in out.columns:
-            out = out.rename(columns={target_upfront: "upfront"})
-    elif "upfront" in out.columns:
-        out["upfront"] = _as_series(out, "upfront").map(extract_upfront_months)
-
     if "rental_type" in out.columns and "rental" in out.columns:
-        term_cols = [c for c in ["upfront", "term", "annual_mileage", "mileage"] if c in out.columns]
+        term_cols = [c for c in ["term", "mileage", "annual_mileage"] if c in out.columns]
         id_vars = [c for c in out.columns if c not in term_cols + ["rental_type", "rental"]]
         out = _pivot_rental_types_wide(melted=out, id_vars=id_vars, term_cols=term_cols)
 
-    for cap_col in ["cap_code", "CAP CODE", "CAP Code"]:
+    for cap_col in ["cap_code", "CAP CODE"]:
         if cap_col in out.columns:
             cap_s = _as_series(out, cap_col)
             out = out[cap_s.astype(str).str.strip().str.upper() != "CAP CODE"]
@@ -925,9 +544,6 @@ def convert_ratebook(
 ) -> tuple[pd.DataFrame, DetectionRecipe]:
     """Read a ratebook sheet, auto-detect its layout, normalize rows, and clean columns."""
     raw_df = _read_raw_sheet(source, sheet_name=sheet_name)
-    if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
-        return pd.DataFrame(), DetectionRecipe(layout_type="flat", notes=["No data rows found."])
-
     recipe = auto_detect_recipe(raw_df)
 
     if recipe.layout_type == "quote_matrix":
@@ -935,7 +551,7 @@ def convert_ratebook(
     elif recipe.layout_type == "matrix":
         df = _unpivot_matrix_sheet(raw_df, header_row=recipe.header_row)
     else:
-        h_row = min(max(recipe.header_row, 0), len(raw_df) - 1)
+        h_row = recipe.header_row
         header_vals = [_normalize_cell(v) for v in raw_df.iloc[h_row]]
         col_names = [h if h else f"col_{i}" for i, h in enumerate(header_vals)]
         df = raw_df.iloc[h_row + 1 :].copy()
