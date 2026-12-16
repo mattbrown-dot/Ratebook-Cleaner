@@ -14,7 +14,7 @@ TERM_MILEAGE_PATTERN = re.compile(
     r"^\s*(\d{2,3})\s*[*x/_\-]\s*(\d+)\s*([kKmM]?)\s*$"
 )
 TERM_ONLY_PATTERN = re.compile(
-    r"^\s*(\d{1,3})\s*(?:m|mo|mos|mths?|months?)\s*$", re.IGNORECASE
+    r"^\s*(\d{1,3})\s*(?:m|mo|mos|mths?|months?)?\s*$", re.IGNORECASE
 )
 MPA_MILEAGE_PATTERN = re.compile(
     r"^\s*(\d[\d,\s]*)\s*(?:mpa|pa|miles?(?:\s*p\.?\s*a\.?|\s*per\s*annum)?)\s*$",
@@ -73,7 +73,10 @@ def _normalize_cell(val: Any) -> str:
 
 
 def _parse_term_token(token: str) -> int | None:
-    match = TERM_ONLY_PATTERN.match(_normalize_cell(token))
+    s = _normalize_cell(token)
+    if not s:
+        return None
+    match = re.match(r"^\s*(\d{1,3})\s*(?:m|mo|mos|mths?|months?)\s*$", s, re.IGNORECASE)
     if not match:
         return None
     val = int(match.group(1))
@@ -94,6 +97,11 @@ def _parse_mpa_token(token: str) -> int | None:
     if k_match:
         val = int(k_match.group(1)) * 1000
         return val if 1000 <= val <= 250000 else None
+    plain_num = re.sub(r"[\s,]+", "", s)
+    if plain_num.isdigit():
+        val = int(plain_num)
+        if 4000 <= val <= 100000 and val % 500 == 0:
+            return val
     return None
 
 
@@ -403,25 +411,16 @@ def _find_header_row(raw_df: pd.DataFrame) -> int:
 
 
 def _has_grouped_term_mpa_blocks(raw_df: pd.DataFrame) -> bool:
-    """Detect sheets with term spans (e.g. 24m/36m/48m) or repeating rate subheader blocks."""
+    """Detect sheets with repeating rate subheader groups (e.g. Finance/Service/Total/XS PPM) across blocks."""
     if raw_df is None or raw_df.empty:
         return False
-    term_hits = 0
-    mpa_hits = 0
     sub_hits = 0
     scan_limit = min(len(raw_df), 60)
     for r in range(scan_limit):
         for v in raw_df.iloc[r]:
-            s = _normalize_cell(v)
-            if not s:
-                continue
-            if _parse_term_token(s) is not None:
-                term_hits += 1
-            elif _parse_mpa_token(s) is not None:
-                mpa_hits += 1
-            elif s.lower() in RATE_SUBHEADERS:
+            if _normalize_cell(v).lower() in RATE_SUBHEADERS:
                 sub_hits += 1
-    return sub_hits >= 4 and (term_hits >= 1 or mpa_hits >= 2)
+    return sub_hits >= 4
 
 
 def _forward_fill_matrix_row(raw_df: pd.DataFrame, header_row: int) -> list[str]:
@@ -497,7 +496,7 @@ def auto_detect_recipe(raw_df: pd.DataFrame) -> DetectionRecipe:
             value_columns=["finance_rental", "service_rental", "total_rental", "xs_ppm"],
             rate_types=["Finance", "Service", "Total", "XS PPM"],
             notes=[
-                "Detected grouped term (e.g. 24m/36m/48m) and mileage (e.g. 6000 mpa) matrix blocks."
+                "Detected repeating matrix rate blocks; unpivoting into single term, mileage, and rental columns."
             ],
         )
 
@@ -719,7 +718,7 @@ def _pivot_rental_types_wide(
 
 
 def _unpivot_grouped_term_mpa(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
-    """Unpivot sheets with term spans (e.g. 24m/36m/48m), mileage blocks (e.g. 6000 mpa), and rate subheaders."""
+    """Unpivot sheets with repeating rate subheader blocks (Finance/Service/Total/XS PPM) across terms & mileages."""
     n_cols = raw_df.shape[1]
     term_by_col: list[int | None] = [None] * n_cols
     mpa_by_col: list[int | None] = [None] * n_cols
@@ -754,23 +753,33 @@ def _unpivot_grouped_term_mpa(raw_df: pd.DataFrame, header_row: int) -> pd.DataF
     matrix_specs: list[dict[str, Any]] = []
     static_cols: list[tuple[int, str]] = []
     seen_static: dict[str, int] = {}
+    block_num = 0
+    in_block = False
 
     for c_idx in range(n_cols):
         sub_h = sub_headers[c_idx]
         sub_lower = sub_h.lower()
-        mpa_val = mpa_by_col[c_idx]
-        term_val = term_by_col[c_idx]
 
-        if sub_lower in RATE_SUBHEADERS and mpa_val is not None:
-            total_mileage = int(round(mpa_val * (term_val / 12.0))) if term_val and term_val > 0 else np.nan
+        if sub_lower in RATE_SUBHEADERS:
+            if not in_block:
+                block_num += 1
+                in_block = True
+            term_val = term_by_col[c_idx]
+            mpa_val = mpa_by_col[c_idx]
+            if term_val is not None and mpa_val is not None:
+                total_mileage: Any = int(round(mpa_val * (term_val / 12.0))) if term_val > 0 else np.nan
+            else:
+                total_mileage = mpa_val
             matrix_specs.append({
                 "col_idx": c_idx,
+                "block_idx": block_num,
                 "term": term_val,
                 "annual_mileage": mpa_val,
                 "mileage": total_mileage,
                 "rental_type": sub_h,
             })
         else:
+            in_block = False
             base_name = sub_h if sub_h else f"col_{c_idx}"
             cnt = seen_static.get(base_name, 0)
             seen_static[base_name] = cnt + 1
@@ -803,6 +812,7 @@ def _unpivot_grouped_term_mpa(raw_df: pd.DataFrame, header_row: int) -> pd.DataF
     ren_str = melted["rental"].astype(str).str.strip()
     melted = melted[melted["rental"].notna() & ren_str.ne("") & ren_str.str.lower().ne("nan")].copy()
 
+    melted["__block"] = melted["__m_col"].map(lambda k: meta_lookup[k]["block_idx"])
     melted["term"] = melted["__m_col"].map(lambda k: meta_lookup[k]["term"])
     melted["annual_mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["annual_mileage"])
     melted["mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["mileage"])
@@ -812,11 +822,28 @@ def _unpivot_grouped_term_mpa(raw_df: pd.DataFrame, header_row: int) -> pd.DataF
     melted["rental"] = pd.to_numeric(melted["rental"], errors="coerce")
     melted = melted.dropna(subset=["rental"])
 
-    return _pivot_rental_types_wide(
+    term_cols = ["__block"]
+    if melted["term"].notna().any():
+        term_cols.append("term")
+    else:
+        melted = melted.drop(columns=["term"])
+    if melted["annual_mileage"].notna().any():
+        term_cols.append("annual_mileage")
+    else:
+        melted = melted.drop(columns=["annual_mileage"])
+    if melted["mileage"].notna().any():
+        term_cols.append("mileage")
+    else:
+        melted = melted.drop(columns=["mileage"])
+
+    pivoted = _pivot_rental_types_wide(
         melted=melted,
         id_vars=id_vars,
-        term_cols=["term", "annual_mileage", "mileage"],
+        term_cols=term_cols,
     )
+    if "__block" in pivoted.columns:
+        pivoted = pivoted.drop(columns=["__block"])
+    return pivoted
 
 
 def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame:
