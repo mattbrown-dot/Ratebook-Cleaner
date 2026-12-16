@@ -642,4 +642,122 @@ def _unpivot_matrix_sheet(raw_df: pd.DataFrame, header_row: int) -> pd.DataFrame
 
     if not matrix_specs:
         col_names = [name for _, name in static_cols]
-        body = raw_df.iloc[header_row +
+        body = raw_df.iloc[header_row + 1 :].copy()
+        body.columns = col_names
+        return body.dropna(how="all").reset_index(drop=True)
+
+    data_start = header_row + 1
+    if sub_row_idx is not None and sub_row_idx >= data_start:
+        data_start = sub_row_idx + 1
+
+    body = raw_df.iloc[data_start:].dropna(how="all").copy()
+    if body.empty:
+        return pd.DataFrame()
+
+    rename_map: dict[int, str] = {idx: name for idx, name in static_cols}
+    for spec in matrix_specs:
+        rename_map[spec["col_idx"]] = f"__m_{spec['col_idx']}"
+
+    body = body.rename(columns=rename_map)
+    id_vars = [name for _, name in static_cols]
+    value_vars = [f"__m_{spec['col_idx']}" for spec in matrix_specs]
+    meta_lookup = {f"__m_{spec['col_idx']}": spec for spec in matrix_specs}
+
+    melted = body.melt(
+        id_vars=id_vars,
+        value_vars=value_vars,
+        var_name="__m_col",
+        value_name="rental",
+    )
+
+    ren_str = melted["rental"].astype(str).str.strip()
+    melted = melted[melted["rental"].notna() & ren_str.ne("") & ren_str.str.lower().ne("nan")].copy()
+
+    melted["term"] = melted["__m_col"].map(lambda k: meta_lookup[k]["term"])
+    melted["mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["mileage"])
+    melted["annual_mileage"] = melted["__m_col"].map(lambda k: meta_lookup[k]["annual_mileage"])
+    melted["rental_type"] = melted["__m_col"].map(lambda k: meta_lookup[k]["rental_type"])
+    melted = melted.drop(columns=["__m_col"])
+
+    melted["rental"] = pd.to_numeric(melted["rental"], errors="coerce")
+    melted = melted.dropna(subset=["rental"])
+
+    return _pivot_rental_types_wide(
+        melted=melted,
+        id_vars=id_vars,
+        term_cols=["term", "mileage", "annual_mileage"],
+    )
+
+
+def clean_ratebook_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure separate rental-type columns, normalize upfront values, and drop empty columns."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+
+    out = df.copy()
+
+    if "Dec-26" in out.columns and "manufacturer" not in out.columns:
+        out = out.rename(columns={"Dec-26": "manufacturer"})
+
+    upfront_candidates = [
+        c for c in out.columns if UPFRONT_COLUMN_PATTERN.search(str(c))
+    ]
+    if upfront_candidates:
+        target_upfront = "upfront" if "upfront" in out.columns else upfront_candidates[0]
+        s = _as_series(out, target_upfront)
+        out[target_upfront] = s.map(extract_upfront_months)
+        if target_upfront != "upfront" and "upfront" not in out.columns:
+            out = out.rename(columns={target_upfront: "upfront"})
+    elif "upfront" in out.columns:
+        out["upfront"] = _as_series(out, "upfront").map(extract_upfront_months)
+
+    if "rental_type" in out.columns and "rental" in out.columns:
+        term_cols = [c for c in ["upfront", "term", "mileage", "annual_mileage"] if c in out.columns]
+        id_vars = [c for c in out.columns if c not in term_cols + ["rental_type", "rental"]]
+        out = _pivot_rental_types_wide(melted=out, id_vars=id_vars, term_cols=term_cols)
+
+    for cap_col in ["cap_code", "CAP CODE"]:
+        if cap_col in out.columns:
+            cap_s = _as_series(out, cap_col)
+            out = out[cap_s.astype(str).str.strip().str.upper() != "CAP CODE"]
+
+    out = out.loc[:, ~out.columns.duplicated()]
+    out = out.dropna(axis=1, how="all")
+
+    keep_cols: list[str] = []
+    for col in out.columns:
+        s = _as_series(out, col)
+        non_null = s.dropna().astype(str).str.strip()
+        meaningful = non_null[~non_null.str.lower().isin(["", "nan", "none", "<na>"])]
+        if len(meaningful) > 0:
+            keep_cols.append(col)
+    out = out[keep_cols]
+
+    return out.reset_index(drop=True)
+
+
+def convert_ratebook(
+    source: str | Path | io.BytesIO,
+    sheet_name: str | int = 0,
+) -> tuple[pd.DataFrame, DetectionRecipe]:
+    """Read a ratebook sheet, auto-detect its layout, normalize rows, and clean columns."""
+    raw_df = _read_raw_sheet(source, sheet_name=sheet_name)
+    if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+        return pd.DataFrame(), DetectionRecipe(layout_type="flat", notes=["No data rows found."])
+
+    recipe = auto_detect_recipe(raw_df)
+
+    if recipe.layout_type == "quote_matrix":
+        df = _unpivot_quote_matrix(raw_df)
+    elif recipe.layout_type == "matrix":
+        df = _unpivot_matrix_sheet(raw_df, header_row=recipe.header_row)
+    else:
+        h_row = min(max(recipe.header_row, 0), len(raw_df) - 1)
+        header_vals = [_normalize_cell(v) for v in raw_df.iloc[h_row]]
+        col_names = [h if h else f"col_{i}" for i, h in enumerate(header_vals)]
+        df = raw_df.iloc[h_row + 1 :].copy()
+        df.columns = col_names
+        df = df.dropna(how="all")
+
+    cleaned_df = clean_ratebook_columns(df)
+    return cleaned_df, recipe
