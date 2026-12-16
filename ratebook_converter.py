@@ -498,6 +498,7 @@ def _pivot_rental_types_wide(
         columns="__rental_col",
         values="rental",
         aggfunc="first",
+        dropna=False,
     ).reset_index()
     pivoted = pivoted.drop(columns=["__seq"])
     pivoted.columns.name = None
